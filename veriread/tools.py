@@ -1,0 +1,575 @@
+"""Multi-turn visual inspection & ReFocus-style scratchpad tools for OCR RL."""
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+
+from .transforms import ImageTransform, transform_image
+
+TOOL_SCHEMAS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "crop_zoom",
+            "description": (
+                "Crop and zoom into a rectangular region of the original image to inspect small, blurry, "
+                "or dense text. Coordinates are normalized [0, 1000] (x0, y0 = top-left; x1, y1 = bottom-right)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x0": {"type": "number", "description": "Left edge in [0, 1000]"},
+                    "y0": {"type": "number", "description": "Top edge in [0, 1000]"},
+                    "x1": {"type": "number", "description": "Right edge in [0, 1000]"},
+                    "y1": {"type": "number", "description": "Bottom edge in [0, 1000]"},
+                    "scale": {"type": "number", "description": "Optional upscaling factor (1.0..4.0, default 2.0)"},
+                },
+                "required": ["x0", "y0", "x1", "y1"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "rotate_view",
+            "description": "Rotate the current view clockwise by angle_deg (e.g. 90, 180, 270, or small tilt angle) to read rotated or upside-down text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "angle_deg": {"type": "number", "description": "Clockwise rotation in degrees (-180..360)"},
+                },
+                "required": ["angle_deg"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "flip_view",
+            "description": "Flip (mirror) the current view horizontally or vertically to read mirrored/reflected text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "direction": {
+                        "type": "string",
+                        "enum": ["horizontal", "vertical"],
+                        "description": "Mirror axis: 'horizontal' (left-right) or 'vertical' (top-bottom).",
+                    },
+                },
+                "required": ["direction"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "enhance_view",
+            "description": "Adjust contrast, sharpness, or invert colors on a region (or current view) to read low-contrast, backlit, or faded text.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "contrast": {"type": "number", "description": "Contrast multiplier (0.5..3.0, default 1.6)"},
+                    "sharpness": {"type": "number", "description": "Sharpness multiplier (0.5..3.0, default 1.8)"},
+                    "invert": {"type": "boolean", "description": "Invert colors if true (useful for dark backlit LEDs)"},
+                    "x0": {"type": "number", "description": "Optional crop left in [0, 1000]"},
+                    "y0": {"type": "number", "description": "Optional crop top in [0, 1000]"},
+                    "x1": {"type": "number", "description": "Optional crop right in [0, 1000]"},
+                    "y1": {"type": "number", "description": "Optional crop bottom in [0, 1000]"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "grid_overlay",
+            "description": "Overlay a labeled coordinate grid (0..1000) on the image to help measure exact bounding boxes or polygons.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "step": {"type": "integer", "description": "Grid spacing in [0, 1000] units (default 100)"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "highlight_box",
+            "description": (
+                "Visual scratchpad: draw an attention box around a region [x0, y0, x1, y1] (0..1000) with optional label "
+                "to mark evidence, track read regions, or check alignment."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x0": {"type": "number", "description": "Left edge in [0, 1000]"},
+                    "y0": {"type": "number", "description": "Top edge in [0, 1000]"},
+                    "x1": {"type": "number", "description": "Right edge in [0, 1000]"},
+                    "y1": {"type": "number", "description": "Bottom edge in [0, 1000]"},
+                    "color": {"type": "string", "description": "Outline color (red, green, blue, yellow, cyan, magenta; default red)"},
+                    "label": {"type": "string", "description": "Optional short label to render at top-left of the box"},
+                    "reset": {"type": "boolean", "description": "If true, clear prior scratchpad drawings first (default false)"},
+                },
+                "required": ["x0", "y0", "x1", "y1"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "draw_ruler",
+            "description": (
+                "Visual scratchpad: draw a horizontal or vertical alignment ruler across the image at normalized position `pos` in [0, 1000] "
+                "(useful for tracing table rows/columns or checking spatial alignment)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "orientation": {
+                        "type": "string",
+                        "enum": ["horizontal", "vertical"],
+                        "description": "Ruler orientation ('horizontal' at y=pos, or 'vertical' at x=pos).",
+                    },
+                    "pos": {"type": "number", "description": "Position in [0, 1000] along the perpendicular axis"},
+                    "color": {"type": "string", "description": "Line color (cyan, red, yellow, green, magenta; default cyan)"},
+                    "reset": {"type": "boolean", "description": "If true, clear prior scratchpad drawings first (default false)"},
+                },
+                "required": ["orientation", "pos"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "mask_region",
+            "description": (
+                "Visual scratchpad: dim, blur, or mask out a region [x0, y0, x1, y1] (0..1000) to suppress distracting text "
+                "or mark already-transcribed areas."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "x0": {"type": "number", "description": "Left edge in [0, 1000]"},
+                    "y0": {"type": "number", "description": "Top edge in [0, 1000]"},
+                    "x1": {"type": "number", "description": "Right edge in [0, 1000]"},
+                    "y1": {"type": "number", "description": "Bottom edge in [0, 1000]"},
+                    "mode": {"type": "string", "enum": ["dim", "blur", "solid"], "description": "Masking style (default dim)"},
+                    "reset": {"type": "boolean", "description": "If true, clear prior scratchpad drawings first (default false)"},
+                },
+                "required": ["x0", "y0", "x1", "y1"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "reset_view",
+            "description": "Reset the view and visual scratchpad back to the original episode image.",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+]
+
+TOOL_SYSTEM_PROMPT = (
+    "You have access to visual inspection and scratchpad tools (all coordinates in [0, 1000]): "
+    "`crop_zoom(x0, y0, x1, y1, scale=2.0)`, `rotate_view(angle_deg)`, `flip_view(direction)`, "
+    "`enhance_view(contrast=1.6, sharpness=1.8, invert=false, ...)`, `grid_overlay(step=100)`, "
+    "`highlight_box(x0, y0, x1, y1, color='red', label='')`, `draw_ruler(orientation, pos, color='cyan')`, "
+    "`mask_region(x0, y0, x1, y1, mode='dim')`, and `reset_view()`. "
+    "Use them whenever text is tiny, blurry, rotated, mirrored, low-contrast, tabular, or dense. "
+    "You may invoke tools via native tool calls OR by emitting `<tool_call>{\"name\": \"crop_zoom\", \"arguments\": {...}}</tool_call>`. "
+    "When ready, output ONLY your final answer with no tool call tags."
+)
+
+_NAMED_COLORS: dict[str, tuple[int, int, int]] = {
+    "red": (235, 50, 50),
+    "green": (40, 200, 70),
+    "blue": (50, 120, 255),
+    "yellow": (250, 220, 40),
+    "cyan": (40, 225, 240),
+    "magenta": (235, 60, 220),
+    "orange": (250, 145, 30),
+    "white": (245, 245, 245),
+    "black": (20, 20, 20),
+}
+
+
+@dataclass
+class ToolCall:
+    name: str
+    arguments: dict[str, Any]
+    call_id: str | None = None
+
+
+@dataclass
+class ToolCallRecord:
+    """Structured telemetry for one executed tool call (used by grounded tool reward)."""
+    name: str
+    arguments: dict[str, Any]
+    ok: bool
+    box_norm100: tuple[float, float, float, float] | None = None
+    is_duplicate: bool = False
+    turn: int = 0
+
+
+@dataclass
+class ToolResult:
+    ok: bool
+    message: str
+    image_data_url: str | None = None
+    image_size: tuple[int, int] | None = None
+    record: ToolCallRecord | None = None
+
+
+_XML_TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+
+
+def parse_tool_calls(action: str | dict[str, Any]) -> list[ToolCall]:
+    """Parse tool calls from either an OpenAI/OpenRouter assistant message dict or raw text containing <tool_call> JSON."""
+    calls: list[ToolCall] = []
+    if isinstance(action, dict):
+        if "name" in action and "arguments" in action:
+            args = action["arguments"]
+            if isinstance(args, str):
+                args = json.loads(args)
+            return [ToolCall(name=str(action["name"]), arguments=dict(args), call_id=action.get("id"))]
+        for tc in action.get("tool_calls") or []:
+            fn = tc.get("function") or {}
+            args = fn.get("arguments") or {}
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except Exception:
+                    args = {}
+            if fn.get("name"):
+                calls.append(ToolCall(name=str(fn["name"]), arguments=dict(args), call_id=tc.get("id")))
+        if calls:
+            return calls
+        text = str(action.get("content") or "")
+    else:
+        text = str(action or "")
+
+    for m in _XML_TOOL_RE.finditer(text):
+        try:
+            obj = json.loads(m.group(1))
+            if isinstance(obj, dict) and obj.get("name"):
+                args = obj.get("arguments") or {}
+                if isinstance(args, str):
+                    args = json.loads(args)
+                calls.append(ToolCall(name=str(obj["name"]), arguments=dict(args)))
+        except Exception:
+            continue
+    return calls
+
+
+def encode_pil_data_url(im: Image.Image, max_side: int = 1600, fmt: str = "PNG") -> str:
+    work = im.convert("RGB")
+    if max(work.size) > max_side:
+        work.thumbnail((max_side, max_side), Image.LANCZOS)
+    buf = io.BytesIO()
+    if fmt.upper() == "JPEG":
+        work.save(buf, format="JPEG", quality=92)
+        mime = "image/jpeg"
+    else:
+        work.save(buf, format="PNG", compress_level=1)
+        mime = "image/png"
+    return f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
+
+
+class VisualToolExecutor:
+    """Executes deterministic PIL-based visual inspection and scratchpad tools on an episode's image."""
+
+    def __init__(
+        self,
+        image_path: str | Path,
+        image_transform: ImageTransform | None = None,
+        max_orig_side: int | None = None,
+    ):
+        self.image_path = Path(image_path)
+        self.image_transform = image_transform
+        raw = Image.open(self.image_path).convert("RGB")
+        if max_orig_side and max(raw.size) > max_orig_side:
+            raw.thumbnail((max_orig_side, max_orig_side), Image.LANCZOS)
+        self._orig = transform_image(raw, image_transform)
+        self._current = self._orig
+        self._canvas: Image.Image | None = None
+        self._seen_signatures: set[str] = set()
+        self.history: list[ToolCallRecord] = []
+
+    def _get_canvas(self, reset: bool = False) -> Image.Image:
+        if reset or self._canvas is None:
+            self._canvas = self._orig.copy()
+        return self._canvas
+
+    @property
+    def orig_image(self) -> Image.Image:
+        return self._orig
+
+    @property
+    def orig_size(self) -> tuple[int, int]:
+        return self._orig.size
+
+    def _norm_box_to_px_and_norm100(
+        self, x0: float, y0: float, x1: float, y1: float, im: Image.Image | None = None
+    ) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]]:
+        target = im or self._orig
+        W, H = target.size
+        scale = 100.0 if max(x0, y0, x1, y1) <= 100.0 and (x1 - x0) <= 100.0 and (y1 - y0) <= 100.0 and max(x1, y1) <= 100.0 else 1000.0
+        nx0, ny0 = max(0.0, min(100.0, x0 * 100.0 / scale)), max(0.0, min(100.0, y0 * 100.0 / scale))
+        nx1, ny1 = max(0.0, min(100.0, x1 * 100.0 / scale)), max(0.0, min(100.0, y1 * 100.0 / scale))
+        if nx1 < nx0:
+            nx0, nx1 = nx1, nx0
+        if ny1 < ny0:
+            ny0, ny1 = ny1, ny0
+        px0 = max(0, min(W - 1, int(round(nx0 * W / 100.0))))
+        py0 = max(0, min(H - 1, int(round(ny0 * H / 100.0))))
+        px1 = max(px0 + 4, min(W, int(round(nx1 * W / 100.0))))
+        py1 = max(py0 + 4, min(H, int(round(ny1 * H / 100.0))))
+        return (px0, py0, px1, py1), (nx0, ny0, nx1, ny1)
+
+    def _color_rgb(self, name: Any, default: str = "red") -> tuple[int, int, int]:
+        if isinstance(name, str):
+            low = name.strip().lower()
+            if low in _NAMED_COLORS:
+                return _NAMED_COLORS[low]
+            if re.match(r"^#[0-9a-f]{6}$", low):
+                return (int(low[1:3], 16), int(low[3:5], 16), int(low[5:7], 16))
+        return _NAMED_COLORS[default]
+
+    def _record(
+        self,
+        name: str,
+        args: dict[str, Any],
+        ok: bool,
+        turn: int,
+        box_norm100: tuple[float, float, float, float] | None = None,
+    ) -> ToolCallRecord:
+        sig = json.dumps({"n": name, "a": args}, sort_keys=True, default=str)
+        is_dup = sig in self._seen_signatures
+        self._seen_signatures.add(sig)
+        rec = ToolCallRecord(
+            name=name,
+            arguments=dict(args),
+            ok=ok,
+            box_norm100=box_norm100,
+            is_duplicate=is_dup,
+            turn=turn,
+        )
+        self.history.append(rec)
+        return rec
+
+    def execute(self, call: ToolCall, turn: int = 0, encode_data_url: bool = True) -> ToolResult:
+        name = call.name.strip()
+        args = call.arguments or {}
+        def _enc(im: Image.Image) -> str | None:
+            return encode_pil_data_url(im) if encode_data_url else None
+
+        try:
+            if name == "crop_zoom":
+                (px0, py0, px1, py1), nbox = self._norm_box_to_px_and_norm100(
+                    float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"])
+                )
+                scale = max(1.0, min(4.0, float(args.get("scale", 2.0))))
+                crop = self._orig.crop((px0, py0, px1, py1))
+                nw = min(1600, max(32, int(round(crop.width * scale))))
+                nh = min(1600, max(32, int(round(crop.height * scale))))
+                zoomed = crop.resize((nw, nh), Image.LANCZOS)
+                self._current = zoomed
+                rec = self._record(name, args, True, turn, box_norm100=nbox)
+                return ToolResult(
+                    ok=True,
+                    message=f"Cropped [{px0},{py0},{px1},{py1}] px and zoomed to {nw}x{nh}. Report final coordinates in the ORIGINAL full-image frame.",
+                    image_data_url=_enc(zoomed),
+                    image_size=(nw, nh),
+                    record=rec,
+                )
+
+            if name == "rotate_view":
+                angle = float(args.get("angle_deg", 90.0))
+                rot = self._current.rotate(-angle, expand=True, resample=Image.BICUBIC)
+                self._current = rot
+                rec = self._record(name, args, True, turn)
+                return ToolResult(
+                    ok=True,
+                    message=f"Rotated view clockwise by {angle:.1f} deg ({rot.width}x{rot.height}). Report final coordinates in the ORIGINAL image frame.",
+                    image_data_url=_enc(rot),
+                    image_size=rot.size,
+                    record=rec,
+                )
+
+            if name == "flip_view":
+                direction = str(args.get("direction", "horizontal")).strip().lower()
+                if direction == "vertical":
+                    flipped = ImageOps.flip(self._current)
+                else:
+                    direction = "horizontal"
+                    flipped = ImageOps.mirror(self._current)
+                self._current = flipped
+                rec = self._record(name, {"direction": direction}, True, turn)
+                return ToolResult(
+                    ok=True,
+                    message=f"Flipped view {direction}ly ({flipped.width}x{flipped.height}).",
+                    image_data_url=_enc(flipped),
+                    image_size=flipped.size,
+                    record=rec,
+                )
+
+            if name == "enhance_view":
+                nbox = None
+                if all(k in args for k in ("x0", "y0", "x1", "y1")):
+                    (px0, py0, px1, py1), nbox = self._norm_box_to_px_and_norm100(
+                        float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"])
+                    )
+                    im = self._orig.crop((px0, py0, px1, py1))
+                else:
+                    im = self._current.copy()
+                contrast = max(0.5, min(3.0, float(args.get("contrast", 1.6))))
+                sharpness = max(0.5, min(3.0, float(args.get("sharpness", 1.8))))
+                im = ImageEnhance.Contrast(im).enhance(contrast)
+                im = ImageEnhance.Sharpness(im).enhance(sharpness)
+                if bool(args.get("invert", False)):
+                    im = ImageOps.invert(im)
+                self._current = im
+                rec = self._record(name, args, True, turn, box_norm100=nbox)
+                return ToolResult(
+                    ok=True,
+                    message=f"Enhanced view (contrast={contrast}, sharpness={sharpness}, invert={bool(args.get('invert', False))}).",
+                    image_data_url=_enc(im),
+                    image_size=im.size,
+                    record=rec,
+                )
+
+            if name == "grid_overlay":
+                step = max(50, min(500, int(args.get("step", 100))))
+                im = self._orig.copy()
+                if max(im.size) > 1400:
+                    im.thumbnail((1400, 1400), Image.LANCZOS)
+                W, H = im.size
+                dr = ImageDraw.Draw(im)
+                for g in range(step, 1000, step):
+                    x = int(round(g * W / 1000.0))
+                    y = int(round(g * H / 1000.0))
+                    dr.line([(x, 0), (x, H)], fill=(255, 80, 80), width=1)
+                    dr.line([(0, y), (W, y)], fill=(255, 80, 80), width=1)
+                    dr.text((x + 2, 2), str(g), fill=(255, 255, 0))
+                    dr.text((2, y + 2), str(g), fill=(255, 255, 0))
+                self._current = im
+                rec = self._record(name, {"step": step}, True, turn)
+                return ToolResult(
+                    ok=True,
+                    message=f"Overlaid 0..1000 coordinate grid (step={step}).",
+                    image_data_url=_enc(im),
+                    image_size=im.size,
+                    record=rec,
+                )
+
+            if name == "highlight_box":
+                canvas = self._get_canvas(reset=bool(args.get("reset", False)))
+                (px0, py0, px1, py1), nbox = self._norm_box_to_px_and_norm100(
+                    float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"]), im=canvas
+                )
+                rgb = self._color_rgb(args.get("color"), default="red")
+                label = str(args.get("label") or "").strip()[:32]
+                overlay = canvas.convert("RGBA")
+                draw = ImageDraw.Draw(overlay, "RGBA")
+                draw.rectangle([px0, py0, px1, py1], fill=(rgb[0], rgb[1], rgb[2], 38), outline=(rgb[0], rgb[1], rgb[2], 235), width=3)
+                if label:
+                    draw.rectangle([px0, max(0, py0 - 16), min(overlay.width, px0 + 8 * len(label) + 8), py0], fill=(rgb[0], rgb[1], rgb[2], 220))
+                    draw.text((px0 + 3, max(0, py0 - 14)), label, fill=(255, 255, 255, 255))
+                self._canvas = overlay.convert("RGB")
+                self._current = self._canvas
+                rec = self._record(name, args, True, turn, box_norm100=nbox)
+                return ToolResult(
+                    ok=True,
+                    message=f"Highlighted box [{px0},{py0},{px1},{py1}] px on scratchpad.",
+                    image_data_url=_enc(self._canvas),
+                    image_size=self._canvas.size,
+                    record=rec,
+                )
+
+            if name == "draw_ruler":
+                canvas = self._get_canvas(reset=bool(args.get("reset", False)))
+                orient = str(args.get("orientation", "horizontal")).strip().lower()
+                pos = max(0.0, min(1000.0, float(args.get("pos", 500.0))))
+                scale = 100.0 if pos <= 100.0 and args.get("scale") == 100 else 1000.0
+                rgb = self._color_rgb(args.get("color"), default="cyan")
+                W, H = canvas.size
+                dr = ImageDraw.Draw(canvas)
+                if orient == "vertical":
+                    x = max(0, min(W - 1, int(round(pos * W / scale))))
+                    dr.line([(x, 0), (x, H)], fill=rgb, width=2)
+                    dr.text((min(W - 30, x + 4), 4), f"x={int(round(pos))}", fill=rgb)
+                else:
+                    orient = "horizontal"
+                    y = max(0, min(H - 1, int(round(pos * H / scale))))
+                    dr.line([(0, y), (W, y)], fill=rgb, width=2)
+                    dr.text((4, min(H - 16, y + 4)), f"y={int(round(pos))}", fill=rgb)
+                self._canvas = canvas
+                self._current = canvas
+                rec = self._record(name, {"orientation": orient, "pos": pos}, True, turn)
+                return ToolResult(
+                    ok=True,
+                    message=f"Drew {orient} alignment ruler at {pos:.1f}.",
+                    image_data_url=_enc(canvas),
+                    image_size=canvas.size,
+                    record=rec,
+                )
+
+            if name == "mask_region":
+                canvas = self._get_canvas(reset=bool(args.get("reset", False)))
+                (px0, py0, px1, py1), nbox = self._norm_box_to_px_and_norm100(
+                    float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"]), im=canvas
+                )
+                mode = str(args.get("mode", "dim")).strip().lower()
+                region = canvas.crop((px0, py0, px1, py1))
+                if mode == "blur":
+                    region = region.filter(ImageFilter.GaussianBlur(radius=8))
+                elif mode == "solid":
+                    region = Image.new("RGB", region.size, (32, 32, 32))
+                else:
+                    mode = "dim"
+                    region = ImageEnhance.Brightness(region).enhance(0.28)
+                canvas.paste(region, (px0, py0))
+                self._canvas = canvas
+                self._current = canvas
+                rec = self._record(name, args, True, turn, box_norm100=nbox)
+                return ToolResult(
+                    ok=True,
+                    message=f"Masked region [{px0},{py0},{px1},{py1}] px (mode={mode}).",
+                    image_data_url=_enc(canvas),
+                    image_size=canvas.size,
+                    record=rec,
+                )
+
+            if name == "reset_view":
+                self._current = self._orig
+                self._canvas = None
+                rec = self._record(name, {}, True, turn)
+                return ToolResult(
+                    ok=True,
+                    message="Reset view and visual scratchpad to the initial image.",
+                    image_data_url=_enc(self._orig),
+                    image_size=self._orig.size,
+                    record=rec,
+                )
+
+            rec = self._record(name, args, False, turn)
+            return ToolResult(
+                ok=False,
+                message=(
+                    f"Unknown tool '{name}'. Available: crop_zoom, rotate_view, flip_view, enhance_view, "
+                    "grid_overlay, highlight_box, draw_ruler, mask_region, reset_view."
+                ),
+                record=rec,
+            )
+        except Exception as e:
+            rec = self._record(name, args, False, turn)
+            return ToolResult(ok=False, message=f"Tool '{name}' failed: {e}", record=rec)

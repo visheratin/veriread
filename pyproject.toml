@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "veriread"
+version = "0.1.0"
+description = "VeriRead: Verifiable Multi-Turn & Single-Turn OCR, Grounding, and Document VQA RL Environment"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Alexander Visheratin" }]
+keywords = ["ocr", "vqa", "reinforcement-learning", "vlm", "multimodal", "tinker", "trl", "grounding"]
+dependencies = [
+  "pydantic>=2.6.0",
+  "pillow>=10.0.0",
+]
+
+[project.optional-dependencies]
+hf = ["datasets>=2.18.0", "huggingface_hub>=0.24.0"]
+tinker = ["tinker", "tinker-cookbook", "tml-renderers", "chz"]
+trl = ["trl>=0.15.0"]
+dev = ["pytest>=8.0.0"]
+
+[tool.setuptools.packages.find]
+include = ["veriread*"]

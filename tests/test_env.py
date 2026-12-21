@@ -1,0 +1,693 @@
+"""Comprehensive unit tests for ocr_rl_env (Phase 1 + Phase 2)."""
+from __future__ import annotations
+
+import json
+import random
+from pathlib import Path
+
+from PIL import Image
+
+from veriread import (
+    CurriculumScheduler,
+    MultiTurnOCREnv,
+    OCRAnnotation,
+    OCRDataset,
+    Point,
+    RewardEngine,
+    TaskGenerator,
+    Text,
+    TextLine,
+    TextStyle,
+    build_eval_manifest,
+    build_turn_loss_masks,
+    compute_trajectory_hygiene,
+    detect_repetition_loop,
+    load_eval_manifest,
+    parse_prediction_to_annotation,
+    polygon_iou,
+    render_target,
+    transform_annotation,
+    validate_json_schema,
+)
+from veriread.adapters import make_trl_reward_fn
+
+
+def _make_sample_dataset(tmp_path: Path) -> OCRDataset:
+    im1 = tmp_path / "easy.png"
+    im2 = tmp_path / "hard.png"
+    im3 = tmp_path / "notext.png"
+    im4 = tmp_path / "receipt_sign.png"
+    im5 = tmp_path / "table.png"
+    Image.new("RGB", (800, 600), (255, 255, 255)).save(im1)
+    Image.new("RGB", (1600, 1200), (20, 20, 20)).save(im2)
+    Image.new("RGB", (640, 480), (100, 140, 180)).save(im3)
+    Image.new("RGB", (800, 600), (245, 245, 245)).save(im4)
+    Image.new("RGB", (900, 500), (255, 255, 255)).save(im5)
+
+    ann_easy = OCRAnnotation(
+        objects=[
+            Text(
+                type="heading",
+                language="en",
+                script="Latn",
+                colors=["#111111"],
+                lines=[
+                    TextLine(
+                        text="QUARTERLY REPORT",
+                        polygon=[Point(x=10, y=10), Point(x=60, y=10), Point(x=60, y=18), Point(x=10, y=18)],
+                    )
+                ],
+                style=TextStyle(font_weight="700", text_case="uppercase"),
+            ),
+            Text(
+                type="paragraph",
+                language="en",
+                script="Latn",
+                colors=["#222222"],
+                lines=[
+                    TextLine(
+                        text="Revenue grew 24% year over year.",
+                        polygon=[Point(x=10, y=24), Point(x=75, y=24), Point(x=75, y=30), Point(x=10, y=30)],
+                    ),
+                    TextLine(
+                        text="Operating margin reached 18.5%.",
+                        polygon=[Point(x=10, y=32), Point(x=70, y=32), Point(x=70, y=38), Point(x=10, y=38)],
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    hard_lines = []
+    for i in range(18):
+        y = 10.0 + i * 2.2
+        hard_lines.append(
+            TextLine(
+                text=f"空軍軍官學校 {i+1:02d}:15",
+                polygon=[
+                    Point(x=12.0, y=y),
+                    Point(x=48.0, y=y + 2.5),
+                    Point(x=48.0, y=y + 3.8),
+                    Point(x=12.0, y=y + 1.3),
+                ],
+            )
+        )
+    hard_lines.append(
+        TextLine(
+            text="",
+            illegible=True,
+            polygon=[Point(x=60, y=70), Point(x=80, y=70), Point(x=80, y=72), Point(x=60, y=72)],
+        )
+    )
+    ann_hard = OCRAnnotation(
+        objects=[
+            Text(
+                type="sign",
+                language="zh-Hant",
+                script="Hant",
+                colors=["#FFE066"],
+                description="amber LED dot-matrix departure board",
+                lines=hard_lines,
+                style=TextStyle(font_family="dot-matrix", text_orientation="horizontal"),
+            )
+        ]
+    )
+    ann_empty = OCRAnnotation(objects=[], no_text=True)
+
+    # Rich receipt + rule sign for numeric reasoning & conditional rule logic tests
+    ann_rule = OCRAnnotation(
+        objects=[
+            Text(
+                type="sign",
+                language="en",
+                script="Latn",
+                colors=["#CC0000"],
+                lines=[
+                    TextLine(
+                        text="OPEN 09:00 - 17:00",
+                        polygon=[Point(x=10, y=10), Point(x=60, y=10), Point(x=60, y=18), Point(x=10, y=18)],
+                    ),
+                    TextLine(
+                        text="SPEED LIMIT 40",
+                        polygon=[Point(x=10, y=22), Point(x=55, y=22), Point(x=55, y=30), Point(x=10, y=30)],
+                    ),
+                    TextLine(
+                        text="NO SMOKING",
+                        polygon=[Point(x=10, y=34), Point(x=45, y=34), Point(x=45, y=42), Point(x=10, y=42)],
+                    ),
+                ],
+            ),
+            Text(
+                type="list_item",
+                language="en",
+                script="Latn",
+                colors=["#111111"],
+                lines=[
+                    TextLine(
+                        text="Espresso $3.50",
+                        polygon=[Point(x=10, y=50), Point(x=55, y=50), Point(x=55, y=56), Point(x=10, y=56)],
+                    ),
+                    TextLine(
+                        text="Croissant $4.25",
+                        polygon=[Point(x=10, y=58), Point(x=55, y=58), Point(x=55, y=64), Point(x=10, y=64)],
+                    ),
+                    TextLine(
+                        text="Sandwich $9.75",
+                        polygon=[Point(x=10, y=66), Point(x=55, y=66), Point(x=55, y=72), Point(x=10, y=72)],
+                    ),
+                ],
+            ),
+        ]
+    )
+
+    # Geometric table with table_cell blocks (3 rows x 3 cols)
+    grid_vals = [
+        ["Region", "Q1", "Q2"],
+        ["North", "120", "145"],
+        ["South", "98", "112"],
+    ]
+    tbl_objs = []
+    for r_i, row in enumerate(grid_vals):
+        y0, y1 = 10.0 + r_i * 15.0, 20.0 + r_i * 15.0
+        for c_i, val in enumerate(row):
+            x0, x1 = 10.0 + c_i * 25.0, 30.0 + c_i * 25.0
+            tbl_objs.append(
+                Text(
+                    type="table_cell",
+                    language="en",
+                    script="Latn",
+                    colors=["#000000"],
+                    lines=[
+                        TextLine(
+                            text=val,
+                            polygon=[Point(x=x0, y=y0), Point(x=x1, y=y0), Point(x=x1, y=y1), Point(x=x0, y=y1)],
+                        )
+                    ],
+                )
+            )
+    ann_table = OCRAnnotation(objects=tbl_objs)
+
+    manifest = tmp_path / "manifest.jsonl"
+    rows = [
+        {"id": "easy_1", "code": "A1", "image_path": str(im1), "gt": ann_easy.model_dump(exclude_none=True), "width": 800, "height": 600, "split": "train"},
+        {"id": "hard_1", "code": "B15", "image_path": str(im2), "gt": ann_hard.model_dump(exclude_none=True), "width": 1600, "height": 1200, "split": "train"},
+        {"id": "empty_1", "code": "B9", "image_path": str(im3), "gt": ann_empty.model_dump(exclude_none=True), "width": 640, "height": 480, "split": "train"},
+        {"id": "rule_1", "code": "B1", "image_path": str(im4), "gt": ann_rule.model_dump(exclude_none=True), "width": 800, "height": 600, "split": "train"},
+        {"id": "table_1", "code": "A7", "image_path": str(im5), "gt": ann_table.model_dump(exclude_none=True), "width": 900, "height": 500, "split": "train"},
+    ]
+    manifest.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    return OCRDataset.from_manifest_jsonl(manifest)
+
+
+def test_exact_polygon_iou():
+    sq = [Point(x=10, y=10), Point(x=30, y=10), Point(x=30, y=30), Point(x=10, y=30)]
+    shifted = [Point(x=20, y=10), Point(x=40, y=10), Point(x=40, y=30), Point(x=20, y=30)]
+    assert abs(polygon_iou(sq, sq) - 1.0) < 1e-6
+    assert abs(polygon_iou(sq, shifted) - (1.0 / 3.0)) < 1e-4
+
+
+def test_image_complexity_ordering(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    c_easy = ds.get("A1__easy_1").complexity.score
+    c_hard = ds.get("B15__hard_1").complexity.score
+    c_empty = ds.get("B9__empty_1").complexity.score
+    assert c_hard > c_easy + 0.25, (c_easy, c_hard)
+    assert c_empty <= 0.25
+
+
+def test_all_output_formats_roundtrip_and_perfect_reward(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+    rng = random.Random(7)
+
+    for fmt in ["plain_text", "markdown", "xml_tagged", "json_lines", "json_blocks", "json_dynamic", "json_schema_strict", "json_canonical"]:
+        spec = gen.generate(
+            sample,
+            task_complexity=0.85,
+            rng=rng,
+            forced_task_type="strict_schema_ocr" if fmt == "json_schema_strict" else ("grounded_ocr" if fmt.startswith("json_") else "full_ocr"),
+            forced_format=None if fmt == "json_schema_strict" else fmt,  # type: ignore[arg-type]
+        )
+        assert spec.target_text is not None
+        ann_back, ok, err = parse_prediction_to_annotation(spec.target_text, fmt, img_size=spec.image_size, dynamic_spec=spec.dynamic_spec)  # type: ignore[arg-type]
+        assert ok and ann_back is not None, f"Format {fmt} failed parse: {err}"
+        rb = eng.score(spec, spec.target_text)
+        assert rb.total >= 0.92, f"Format {fmt} low self-reward: {rb.to_dict()}"
+
+
+def test_vqa_tasks_and_rewards(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+    rng = random.Random(123)
+
+    for vtype in ["vqa_presence", "vqa_count", "vqa_reading_order", "vqa_spatial", "vqa_attribute"]:
+        spec = gen.generate(sample, task_complexity=0.15, rng=rng, forced_task_type=vtype)  # type: ignore[arg-type]
+        ans = str(spec.target_vqa["answer"])
+        rb_ok = eng.score(spec, ans)
+        rb_bad = eng.score(spec, "zzzzzz 99999")
+        assert rb_ok.total >= 0.95, (vtype, rb_ok.to_dict())
+        assert rb_bad.total <= 0.25, (vtype, rb_bad.to_dict())
+
+
+def test_provenance_grounded_vqa(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+    spec = gen.generate(sample, task_complexity=0.60, rng=random.Random(11), forced_task_type="vqa_grounded")
+    assert spec.output_format == "vqa_json" and spec.target_text is not None
+
+    rb_good = eng.score(spec, spec.target_text)
+    assert rb_good.total >= 0.95, rb_good.to_dict()
+
+    # Right answer but bogus evidence box -> smooth partial credit (<= 0.50), well below full score
+    wrong_box = json.dumps({"answer": spec.target_vqa["answer"], "evidence_box": [800, 800, 990, 990]})
+    rb_wrong_box = eng.score(spec, wrong_box)
+    assert rb_wrong_box.total <= 0.51, rb_wrong_box.to_dict()
+
+    # Wrong answer but exact box -> smooth partial credit (<= 0.35), well below full score
+    wrong_ans = json.dumps({"answer": "TOTALLY WRONG", "evidence_box": spec.target_vqa["evidence_box_norm1000"]})
+    rb_wrong_ans = eng.score(spec, wrong_ans)
+    assert rb_wrong_ans.total <= 0.36, rb_wrong_ans.to_dict()
+
+
+def test_numeric_reasoning_and_rule_logic(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("B1__rule_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+
+    for seed in range(10):
+        sp_num = gen.generate(sample, task_complexity=0.55, rng=random.Random(seed), forced_task_type="vqa_numeric_reasoning")
+        assert sp_num.task_type == "vqa_numeric_reasoning"
+        ans = str(sp_num.target_vqa["answer"])
+        assert eng.score(sp_num, ans).total >= 0.99
+        assert eng.score(sp_num, "999999").total == 0.0
+
+        sp_rule = gen.generate(sample, task_complexity=0.55, rng=random.Random(seed + 100), forced_task_type="vqa_rule_logic")
+        assert sp_rule.task_type == "vqa_rule_logic"
+        r_ans = str(sp_rule.target_vqa["answer"])
+        wrong = "no" if r_ans == "yes" else "yes"
+        assert eng.score(sp_rule, r_ans).total >= 0.99
+        assert eng.score(sp_rule, wrong).total == 0.0
+
+
+def test_unanswerable_vqa(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+
+    sp_short = gen.generate(sample, task_complexity=0.20, rng=random.Random(3), forced_task_type="vqa_unanswerable")
+    assert sp_short.output_format == "vqa_short"
+    assert eng.score(sp_short, "UNANSWERABLE").total == 1.0
+    assert eng.score(sp_short, "support@example.com").total == 0.0
+
+    # Test JSON unanswerable variant
+    found_json = False
+    for s in range(20):
+        sp = gen.generate(sample, task_complexity=0.60, rng=random.Random(s), forced_task_type="vqa_unanswerable")
+        if sp.output_format == "vqa_json":
+            found_json = True
+            assert eng.score(sp, '{"answerable": false, "answer": null}').total == 1.0
+            assert eng.score(sp, '{"answerable": true, "answer": "hallucinated"}').total == 0.0
+            break
+    assert found_json
+
+
+def test_unit_test_ocr(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+    sp = gen.generate(sample, task_complexity=0.35, rng=random.Random(5), forced_task_type="unit_test_ocr")
+    ut = sp.metadata["unit_tests"]
+    assert ut["present"] and ut["absent"]
+
+    rb_ok = eng.score(sp, sp.target_text or "")
+    assert rb_ok.total >= 0.95
+    assert rb_ok.details["unit_tests_passed"] == rb_ok.details["unit_tests_total"]
+
+    # Inject a decoy from absent list -> drops score
+    polluted = (sp.target_text or "") + "\n" + ut["absent"][0]
+    rb_polluted = eng.score(sp, polluted)
+    assert rb_polluted.details["absent_passed"] < len(ut["absent"])
+    assert rb_polluted.total < rb_ok.total
+
+
+def test_table_cell_relations(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A7__table_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+
+    seen_modes = set()
+    for s in range(30):
+        sp = gen.generate(sample, task_complexity=0.75, rng=random.Random(s), forced_task_type="table_cell_relation")
+        assert sp.task_type == "table_cell_relation"
+        if sp.output_format == "vqa_json":
+            seen_modes.add("json")
+            assert eng.score(sp, sp.target_text or "").total >= 0.99
+            assert eng.score(sp, '{"relations": []}').total == 0.0
+        else:
+            seen_modes.add("vqa_short")
+            assert eng.score(sp, str(sp.target_vqa["answer"])).total >= 0.99
+            assert eng.score(sp, "WRONG_CELL").total <= 0.25
+    assert seen_modes == {"json", "vqa_short"}
+
+
+def test_ocr_verify_correct(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+
+    seen_exact = False
+    seen_corr = False
+    for s in range(30):
+        sp = gen.generate(sample, task_complexity=0.65, rng=random.Random(s), forced_task_type="ocr_verify_correct")
+        assert sp.target_text is not None
+        rb_ok = eng.score(sp, sp.target_text)
+        assert rb_ok.total >= 0.98, rb_ok.to_dict()
+        if sp.metadata["is_exact"]:
+            seen_exact = True
+        else:
+            seen_corr = True
+            # Returning the unedited noisy draft marked as "exact" should score notably lower
+            lazy = json.dumps({"status": "exact", "corrected_text": sp.target_vqa["draft_text"]})
+            rb_lazy = eng.score(sp, lazy)
+            assert rb_lazy.total < 0.70, rb_lazy.to_dict()
+    assert seen_exact and seen_corr
+
+
+def test_orientation_traps_and_flip_tool(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    # 4x rot90 returns to identity
+    ann_r = sample.annotation
+    for _ in range(4):
+        ann_r = transform_annotation(ann_r, "rot90")
+    assert polygon_iou(sample.annotation.objects[0].lines[0].polygon, ann_r.objects[0].lines[0].polygon) > 0.999
+    # 2x mirror_h returns to identity
+    ann_m = transform_annotation(transform_annotation(sample.annotation, "mirror_h"), "mirror_h")
+    assert polygon_iou(sample.annotation.objects[0].lines[0].polygon, ann_m.objects[0].lines[0].polygon) > 0.999
+
+    env = MultiTurnOCREnv(ds, max_turns=5, enable_tools=True)
+    obs = env.reset(seed=17, sample=sample, task_type="orientation_trap")
+    tr = env.current_task.image_transform
+    assert tr in ("rot90", "rot180", "rot270", "mirror_h")
+    assert obs.metadata["image_transform"] == tr
+
+    # Apply compensating tool
+    if tr == "mirror_h":
+        r1 = env.step('<tool_call>{"name": "flip_view", "arguments": {"direction": "horizontal"}}</tool_call>')
+    else:
+        undo = {"rot90": 270, "rot180": 180, "rot270": 90}[tr]
+        r1 = env.step(f'<tool_call>{{"name": "rotate_view", "arguments": {{"angle_deg": {undo}}}}}</tool_call>')
+    assert not r1.terminated
+
+    r2 = env.step(env.current_task.target_text or "")
+    assert r2.terminated and r2.reward >= 0.95
+    assert r2.info["reward_breakdown"]["details"]["fixed_orientation"] is True
+
+
+def test_strict_json_schema_conformance(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+    eng = RewardEngine()
+    sp = gen.generate(sample, task_complexity=0.80, rng=random.Random(21), forced_task_type="strict_schema_ocr")
+    assert sp.json_schema is not None and sp.target_text is not None
+
+    # Valid target passes strict schema
+    assert validate_json_schema(json.loads(sp.target_text), sp.json_schema) == []
+    rb_ok = eng.score(sp, sp.target_text)
+    assert rb_ok.total >= 0.92 and rb_ok.details["schema_valid"] is True
+
+    # Extra forbidden property fails strictly
+    bad_obj = json.loads(sp.target_text)
+    bad_obj["unexpected_extra_key"] = 123
+    rb_bad = eng.score(sp, json.dumps(bad_obj))
+    assert rb_bad.format_reward == 0.0 and rb_bad.details["schema_valid"] is False
+
+
+def test_grounded_tool_reward_and_scratchpad_tools(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    sched = CurriculumScheduler(image_complexity=0.80, task_complexity=0.85, rolling_n=4, target_reward=0.80)
+    env = MultiTurnOCREnv(ds, scheduler=sched, max_turns=6, enable_tools=True, auto_curriculum=True)
+
+    obs = env.reset(seed=1, sample=ds.get("B15__hard_1"), task_type="grounded_ocr", output_format="json_canonical")
+    assert obs.turn == 0 and obs.image_data_url is not None and len(obs.tools) == 9
+
+    # Turn 1: grounded crop_zoom intersecting GT text (x=12..48, y=10..50 in norm100 -> 120..480, 100..500 in norm1000)
+    r1 = env.step('<tool_call>{"name": "crop_zoom", "arguments": {"x0": 100, "y0": 100, "x1": 500, "y1": 500, "scale": 2.0}}</tool_call>')
+    assert not r1.terminated and r1.observation is not None
+
+    # Turn 2: visual scratchpad tools (highlight_box, draw_ruler, mask_region)
+    r2 = env.step({
+        "role": "assistant",
+        "tool_calls": [
+            {"id": "c1", "function": {"name": "highlight_box", "arguments": json.dumps({"x0": 120, "y0": 100, "x1": 480, "y1": 300, "label": "board"})}},
+            {"id": "c2", "function": {"name": "draw_ruler", "arguments": json.dumps({"orientation": "horizontal", "pos": 250})}},
+            {"id": "c3", "function": {"name": "mask_region", "arguments": json.dumps({"x0": 700, "y0": 700, "x1": 950, "y1": 950, "mode": "dim"})}},
+        ],
+    })
+    assert not r2.terminated and len(r2.observation.tool_feedback) == 3
+
+    # Turn 3: reset_view
+    r3 = env.step('<tool_call>{"name": "reset_view", "arguments": {}}</tool_call>')
+    assert not r3.terminated
+
+    # Turn 4: final answer using ground truth
+    r4 = env.step(env.current_task.target_text or "")
+    assert r4.terminated and not r4.truncated
+    assert r4.reward >= 0.90, r4.info
+    assert r4.info["reward_breakdown"]["details"]["grounded_hits"] >= 2
+
+    # Anti-placebo test: grounded crop followed by WRONG answer must earn 0 positive tool credit
+    env.reset(seed=2, sample=ds.get("B15__hard_1"), task_type="grounded_ocr", output_format="json_canonical")
+    env.step('<tool_call>{"name": "crop_zoom", "arguments": {"x0": 100, "y0": 100, "x1": 500, "y1": 500}}</tool_call>')
+    r_wrong = env.step('{"objects": [], "no_text": true}')
+    assert r_wrong.info["reward_breakdown"]["details"]["tool_credit_gated"] == 0.0
+
+
+def test_rl_hygiene_and_prompt_variety(tmp_path: Path):
+    # Repetition loop detector
+    loop_txt = ("Revenue grew 24% year over year. " * 20).strip()
+    is_loop, pen = detect_repetition_loop(loop_txt)
+    assert is_loop and pen >= 0.10
+    assert detect_repetition_loop("Short clean text.") == (False, 0.0)
+
+    # Observation loss masking
+    msgs = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": [{"type": "text", "text": "read this"}, {"type": "image_url", "image_url": {"url": "data:..."}}]},
+        {"role": "assistant", "content": '<tool_call>{"name": "crop_zoom", "arguments": {"x0": 0, "y0": 0, "x1": 500, "y1": 500}}</tool_call>'},
+        {"role": "tool", "tool_call_id": "1", "content": "Cropped"},
+        {"role": "user", "content": [{"type": "text", "text": "next"}, {"type": "image_url", "image_url": {"url": "data:..."}}]},
+        {"role": "assistant", "content": "FINAL ANSWER"},
+    ]
+
+    class _DummyTok:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            return [ord(c) for c in text]
+
+    plan = build_turn_loss_masks(msgs, tokenizer=_DummyTok())
+    assert plan["trainable_turns"] == 2
+    assert plan["masked_observation_turns"] == 4
+    assert len(plan["input_ids"]) == len(plan["loss_mask"])
+    assert sum(plan["loss_mask"]) > 0 and 0 in plan["loss_mask"]
+
+    # Over-turn trajectory masking
+    hyg_trunc = compute_trajectory_hygiene({"truncated": True, "reward": 0.0, "turns": 5, "info": {"tool_calls_used": 5}}, mask_overturn=True)
+    assert hyg_trunc["train_mask"] == 0.0 and hyg_trunc["overturn_truncated"] is True
+    hyg_ok = compute_trajectory_hygiene({"truncated": False, "reward": 0.9, "turns": 2, "info": {"tool_calls_used": 1}}, mask_overturn=True)
+    assert hyg_ok["train_mask"] == 1.0
+
+    # Prompt variety across seeds
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+    prompts = {gen.generate(sample, task_complexity=0.30, rng=random.Random(s), forced_task_type="full_ocr", forced_format="plain_text").prompt for s in range(25)}
+    assert len(prompts) >= 4, f"Expected diverse prompts, got {len(prompts)}"
+
+
+def test_frozen_eval_manifest_and_trl_adapter(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    mp = tmp_path / "eval.jsonl"
+    specs = build_eval_manifest(ds, mp, n_tasks=20, seed=99)
+    loaded = load_eval_manifest(mp)
+    assert len(loaded) == 20
+    assert loaded[0].task_id == specs[0].task_id
+
+    reward_fn = make_trl_reward_fn()
+    completions = [sp.target_text or str((sp.target_vqa or {}).get("answer", "")) for sp in loaded]
+    rewards = reward_fn(completions, [sp.to_manifest_dict() for sp in loaded])
+    assert all(r >= 0.90 for r in rewards), rewards
+
+
+def test_tinker_adapter_end_to_end(tmp_path: Path):
+    import asyncio
+    import pickle
+
+    from veriread.adapters import OCREnvGroupBuilder, OCRMessageEnv, OCRRLDatasetBuilder
+
+    ds = _make_sample_dataset(tmp_path)
+    eval_mp = tmp_path / "eval_tinker.jsonl"
+    build_eval_manifest(ds, eval_mp, n_tasks=6, seed=7)
+
+    # 1. OCRRLDatasetBuilder produces shuffled training batches + optional frozen eval dataset
+    builder = OCRRLDatasetBuilder(
+        dataset_root=str(tmp_path / "manifest.jsonl"),
+        is_manifest_jsonl=True,
+        eval_manifest_path=str(eval_mp),
+        batch_size=4,
+        group_size=3,
+        num_batches=5,
+        seed=42,
+        image_complexity_start=0.20,
+        image_complexity_end=0.80,
+        task_complexity_start=0.25,
+        task_complexity_end=0.85,
+    )
+    train_rl, test_rl = asyncio.run(builder())
+    assert len(train_rl) == 5
+    assert test_rl is not None and len(test_rl) == 1
+
+    batch0 = train_rl.get_batch(0)
+    batch_last = train_rl.get_batch(4)
+    assert len(batch0) == 4
+    # Verify soft curriculum progresses smoothly in expectation from batch 0 -> last batch
+    mean_tc0 = sum(b.task_manifest_dict["task_complexity"] for b in batch0) / len(batch0)
+    mean_tc_last = sum(b.task_manifest_dict["task_complexity"] for b in batch_last) / len(batch_last)
+    assert mean_tc_last > mean_tc0
+
+    # 2. OCREnvGroupBuilder must be pickle-safe for Tinker's distributed rollout workers
+    gb: OCREnvGroupBuilder = batch0[0]
+    restored: OCREnvGroupBuilder = pickle.loads(pickle.dumps(gb))
+    assert restored.logging_tags() == gb.logging_tags()
+    assert len(restored.logging_tags()) == 4
+    assert any(t.startswith("effort:") for t in restored.logging_tags())
+    envs = asyncio.run(restored.make_envs(renderer=None))
+    assert len(envs) == 3
+
+    # 3. OCRMessageEnv multi-turn tool call returning PIL ImagePart + grounded tool reward
+    hard_sample = ds.get("B15__hard_1")
+    spec = TaskGenerator().generate(
+        hard_sample, task_complexity=0.85, rng=random.Random(1),
+        forced_task_type="grounded_ocr", forced_format="json_canonical",
+    )
+    msg_env = OCRMessageEnv(task=spec, max_turns=5, enable_tools=True)
+    init_msgs = asyncio.run(msg_env.initial_observation())
+    assert len(init_msgs) == 2
+    assert init_msgs[1]["content"][0]["type"] == "image"
+    assert isinstance(init_msgs[1]["content"][0]["image"], Image.Image)
+
+    # Turn 1: native Tinker/OpenAI tool_calls dict
+    s1 = asyncio.run(msg_env.step({
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {"id": "call_1", "function": {"name": "crop_zoom", "arguments": json.dumps({"x0": 100, "y0": 100, "x1": 500, "y1": 500})}},
+        ],
+    }))
+    assert not s1.episode_done and s1.reward == 0.0
+    assert s1.next_messages[-1]["role"] == "tool"
+    assert s1.next_messages[-1]["content"][1]["type"] == "image"
+    assert isinstance(s1.next_messages[-1]["content"][1]["image"], Image.Image)
+
+    # Turn 2: final answer
+    s2 = asyncio.run(msg_env.step({"role": "assistant", "content": spec.target_text or ""}))
+    assert s2.episode_done and s2.reward >= 0.95
+    assert s2.metrics["episode/grounded_tool_hits"] == 1.0
+    assert s2.metrics["reward/tool_bonus"] > 0.0
+    assert s2.metrics["episode/single_turn"] == 0.0
+
+
+def test_single_turn_tasks(tmp_path: Path):
+    import asyncio
+    from veriread.adapters.tinker_adapter import OCRMessageEnv, OCRRLDataset
+
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+
+    # Single-turn generation should stamp metadata, exclude orientation_trap, and include markdown full_ocr
+    seen_types = set()
+    seen_fmts = set()
+    for s in range(40):
+        sp = gen.generate(sample, task_complexity=0.75, rng=random.Random(s), single_turn=True)
+        assert sp.metadata.get("single_turn") is True
+        assert sp.task_type != "orientation_trap"
+        seen_types.add(sp.task_type)
+        if sp.task_type == "full_ocr":
+            seen_fmts.add(sp.output_format)
+    assert "full_ocr" in seen_types
+    assert "markdown" in seen_fmts
+
+    # OCRRLDataset should mix single-turn (enable_tools=False, max_turns=1) and multi-turn builders
+    rl_ds = OCRRLDataset(dataset=ds, batch_size=20, group_size=2, num_batches=5, seed=7, single_turn_prob=0.5)
+    batch = rl_ds.get_batch(0)
+    st_builders = [b for b in batch if not b.enable_tools]
+    mt_builders = [b for b in batch if b.enable_tools]
+    assert len(st_builders) > 0 and len(mt_builders) > 0
+    for b in st_builders:
+        assert b.max_turns == 1 and b.max_tool_calls == 0
+
+    # Single-turn OCRMessageEnv completes on Turn 1 with tool_bonus == 0 and episode/single_turn == 1.0
+    st_spec = gen.generate(sample, task_complexity=0.65, rng=random.Random(3), forced_task_type="full_ocr", forced_format="markdown", single_turn=True)
+    env = OCRMessageEnv(task=st_spec, max_turns=1, enable_tools=False)
+    init = asyncio.run(env.initial_observation())
+    assert "tool" not in init[0]["content"].lower()
+    res = asyncio.run(env.step({"role": "assistant", "content": st_spec.target_text or ""}))
+    assert res.episode_done and res.reward >= 0.95
+    assert res.metrics["episode/single_turn"] == 1.0
+    assert res.metrics["reward/tool_bonus"] == 0.0
+    assert res.metrics["episode/turns_used"] == 1.0
+
+
+def test_reward_shaping_and_low_var_group_suppression(tmp_path: Path):
+    import asyncio
+    from types import SimpleNamespace
+    from veriread.adapters.tinker_adapter import (
+        OCREnvGroupBuilder,
+        OCRMessageEnv,
+        shape_training_reward,
+    )
+
+    # Convex sharpening amplifies high-accuracy contrast
+    assert shape_training_reward(0.50, scale=2.0) == 0.75
+    assert shape_training_reward(0.85, scale=2.0) > shape_training_reward(0.75, scale=2.0) + 0.70
+    assert shape_training_reward(1.00, scale=2.0) == 3.0
+
+    # OCRMessageEnv preserves raw reward/total while returning shaped reward when enabled
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    spec = TaskGenerator().generate(
+        sample, task_complexity=0.5, rng=random.Random(1),
+        forced_task_type="full_ocr", forced_format="plain_text", single_turn=True,
+    )
+    env = OCRMessageEnv(task=spec, max_turns=1, enable_tools=False, shape_reward=True, reward_scale=2.0)
+    asyncio.run(env.initial_observation())
+    res = asyncio.run(env.step({"role": "assistant", "content": spec.target_text or ""}))
+    assert res.metrics["reward/total"] >= 0.99
+    assert res.reward >= 2.95 and res.metrics["reward/shaped"] == res.reward
+
+    # Low-variance group suppression flattens dead groups to exact constant mean
+    gb = OCREnvGroupBuilder(task_manifest_dict=spec.to_manifest_dict(), min_group_reward_std=0.05)
+    dead_trajs = [SimpleNamespace(transitions=[SimpleNamespace(reward=r)]) for r in [0.68, 0.69, 0.68, 0.69]]
+    deltas_dead = asyncio.run(gb.compute_group_rewards(dead_trajs, []))
+    totals_dead = [r + d[0] for r, d in zip([0.68, 0.69, 0.68, 0.69], deltas_dead)]
+    assert max(totals_dead) - min(totals_dead) < 1e-9
+    assert all(d[1]["episode/low_var_suppressed"] == 1.0 for d in deltas_dead)
+
+    # Healthy mixed group is untouched
+    mixed_trajs = [SimpleNamespace(transitions=[SimpleNamespace(reward=r)]) for r in [0.5, 1.5, 2.5, 3.0]]
+    deltas_mixed = asyncio.run(gb.compute_group_rewards(mixed_trajs, []))
+    assert all(d[0] == 0.0 and d[1]["episode/low_var_suppressed"] == 0.0 for d in deltas_mixed)
+
+
