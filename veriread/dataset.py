@@ -61,6 +61,12 @@ class OCRDataset:
         cset = set(codes)
         return OCRDataset([s for s in self.samples if s.code in cset])
 
+    def filter_max_lines(self, max_lines: int) -> "OCRDataset":
+        return OCRDataset([
+            s for s in self.samples
+            if len(s.annotation.all_lines(include_illegible_empty=False)) <= max_lines
+        ])
+
     @classmethod
     def from_hf_local_mirror(
         cls,

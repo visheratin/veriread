@@ -1,4 +1,4 @@
-"""Comprehensive unit tests for ocr_rl_env (Phase 1 + Phase 2)."""
+"""Comprehensive unit tests for veriread (Phase 1 + Phase 2)."""
 from __future__ import annotations
 
 import json
@@ -270,7 +270,7 @@ def test_provenance_grounded_vqa(tmp_path: Path):
     assert rb_wrong_box.total <= 0.51, rb_wrong_box.to_dict()
 
     # Wrong answer but exact box -> smooth partial credit (<= 0.35), well below full score
-    wrong_ans = json.dumps({"answer": "TOTALLY WRONG", "evidence_box": spec.target_vqa["evidence_box_norm1000"]})
+    wrong_ans = json.dumps({"answer": "ZZZZZZZZ", "evidence_box": spec.target_vqa["evidence_box_norm1000"]})
     rb_wrong_ans = eng.score(spec, wrong_ans)
     assert rb_wrong_ans.total <= 0.36, rb_wrong_ans.to_dict()
 
@@ -689,5 +689,53 @@ def test_reward_shaping_and_low_var_group_suppression(tmp_path: Path):
     mixed_trajs = [SimpleNamespace(transitions=[SimpleNamespace(reward=r)]) for r in [0.5, 1.5, 2.5, 3.0]]
     deltas_mixed = asyncio.run(gb.compute_group_rewards(mixed_trajs, []))
     assert all(d[0] == 0.0 and d[1]["episode/low_var_suppressed"] == 0.0 for d in deltas_mixed)
+
+
+def test_unambiguous_vqa_and_schema_numeric_softening(tmp_path: Path):
+    ds = _make_sample_dataset(tmp_path)
+    gen = TaskGenerator()
+    eng = RewardEngine()
+
+    # 1. vqa_reading_order must skip wild B* scenes (fallback to spot_text/region_ocr)
+    wild = ds.get("B15__hard_1")
+    sp_wild_ro = gen.generate(wild, task_complexity=0.45, rng=random.Random(7), forced_task_type="vqa_reading_order")
+    assert sp_wild_ro.task_type != "vqa_reading_order"
+
+    # 2. vqa_grounded on wild B* scenes must never ask reading-order "first readable line"
+    for s in range(25):
+        sp_g = gen.generate(wild, task_complexity=0.60, rng=random.Random(s), forced_task_type="vqa_grounded")
+        assert sp_g.task_type == "vqa_grounded"
+        assert "reading order" not in sp_g.prompt.lower()
+        rb_g = eng.score(sp_g, sp_g.target_text or "")
+        assert rb_g.total >= 0.95, rb_g.to_dict()
+
+    # 3. strict_schema_ocr gives partial credit (format_reward=0.70) on minor numeric-bound overflow
+    doc = ds.get("A1__easy_1")
+    sp_s = None
+    for s in range(30):
+        cand = gen.generate(doc, task_complexity=0.80, rng=random.Random(s), forced_task_type="strict_schema_ocr")
+        if cand.dynamic_spec and cand.dynamic_spec.box_key:
+            sp_s = cand
+            break
+    assert sp_s is not None and sp_s.target_text is not None
+    obj = json.loads(sp_s.target_text)
+    root_key = sp_s.dynamic_spec.root_key
+    box_key = sp_s.dynamic_spec.box_key
+    items_list = obj[root_key] if root_key else obj
+    box_val = items_list[0][box_key]
+    overflow = 100005  # strictly above maximum in any coord_mode (100, 1000, or pixels)
+    if isinstance(box_val[0], list):
+        box_val[0][0] = overflow
+    else:
+        box_val[2] = overflow
+    rb_bound = eng.score(sp_s, json.dumps(obj))
+    assert rb_bound.format_reward == 0.70 and rb_bound.total >= 0.70, rb_bound.to_dict()
+    assert rb_bound.details["schema_valid"] is False and rb_bound.details.get("schema_errors")
+
+    # 4. OCRDataset.filter_max_lines filters dense samples cleanly
+    small_ds = ds.filter_max_lines(2)
+    assert len(small_ds) < len(ds)
+    assert all(len(s.annotation.all_lines(include_illegible_empty=False)) <= 2 for s in small_ds.samples)
+
 
 

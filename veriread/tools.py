@@ -11,6 +11,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
+Image.MAX_IMAGE_PIXELS = None
+
 from .transforms import ImageTransform, transform_image
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [

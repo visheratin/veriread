@@ -1,5 +1,5 @@
 """
-Tinker / tinker-cookbook RL integration for ocr_rl_env.
+Tinker / tinker-cookbook RL integration for veriread.
 
 Provides:
   - `OCRMessageEnv`: single-use multi-turn `tinker_cookbook.rl.MessageEnv` supporting native
@@ -805,7 +805,7 @@ class OCRRLDataset(RLDataset):
 @_chz_or_dataclass
 class OCRRLDatasetBuilder(RLDatasetBuilder):
     """
-    `chz`-compatible `tinker_cookbook.rl.RLDatasetBuilder` for `ocr_rl_env`.
+    `chz`-compatible `tinker_cookbook.rl.RLDatasetBuilder` for `veriread`.
 
     Pass directly into `tinker_cookbook.rl.train.Config(dataset_builder=OCRRLDatasetBuilder(...))`.
     """
@@ -842,6 +842,7 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
     exclude_sample_ids_path: str | None = None
     eval_transcript_log_path: str | None = None
     gold_only: bool = False
+    max_train_lines: int | None = 150
 
     async def __call__(self) -> tuple[OCRRLDataset, OCRRLDataset | None]:
         exclude_ids: set[str] | None = None
@@ -870,6 +871,11 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
             train_ds_raw = full_ds.filter_split("train")
             if len(train_ds_raw) == 0:
                 train_ds_raw = full_ds
+
+        if self.max_train_lines is not None and self.max_train_lines > 0:
+            filtered = train_ds_raw.filter_max_lines(self.max_train_lines)
+            if len(filtered) > 0:
+                train_ds_raw = filtered
 
         train_rl = OCRRLDataset(
             dataset=train_ds_raw,

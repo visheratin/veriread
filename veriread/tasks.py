@@ -452,11 +452,35 @@ class TaskGenerator:
         )
 
     def _make_vqa_reading_order(self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random) -> TaskSpec:
-        lines = [ln.text.strip() for _, _, ln in sample.annotation.all_lines() if ln.text.strip()]
-        if not lines:
-            return self._make_vqa_count(tid, sample, img_size, tc, rng)
-        ask_first = rng.random() < 0.5
-        ans = lines[0] if ask_first else lines[-1]
+        # Reading-order first/last is only unambiguous on clean few-block document images (A*),
+        # never on wild multi-sign scenes or tiny 1-4 char page numbers.
+        is_clean_doc = sample.code.startswith("A") and len(sample.annotation.objects) <= 3
+        lines_with_bb = [
+            (ln.text.strip(), polygon_to_bbox(ln.polygon))
+            for _, _, ln in sample.annotation.all_lines(include_illegible_empty=False)
+            if ln.text.strip()
+        ]
+        if not lines_with_bb or not is_clean_doc:
+            return self._make_spot_text(tid, sample, img_size, tc, rng) if lines_with_bb else self._make_vqa_count(tid, sample, img_size, tc, rng)
+
+        def _is_good_boundary(txt: str, bb: tuple[float, float, float, float] | None) -> bool:
+            if len(txt) < 5:
+                return False
+            if txt.replace(".", "").replace("-", "").replace(" ", "").isdigit():
+                return False
+            if bb is not None and (bb[3] - bb[1]) < 1.5:
+                return False
+            return True
+
+        cands: list[tuple[bool, str]] = []
+        if _is_good_boundary(lines_with_bb[0][0], lines_with_bb[0][1]):
+            cands.append((True, lines_with_bb[0][0]))
+        if len(lines_with_bb) > 1 and _is_good_boundary(lines_with_bb[-1][0], lines_with_bb[-1][1]):
+            cands.append((False, lines_with_bb[-1][0]))
+        if not cands:
+            return self._make_spot_text(tid, sample, img_size, tc, rng)
+
+        ask_first, ans = rng.choice(cands)
         prompt = pick_prompt(VQA_READING_ORDER_FIRST_PROMPTS if ask_first else VQA_READING_ORDER_LAST_PROMPTS, rng)
         return TaskSpec(
             task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -468,19 +492,42 @@ class TaskGenerator:
         )
 
     def _make_vqa_spatial(self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random) -> TaskSpec:
-        items = [(ln.text.strip(), polygon_to_bbox(ln.polygon)) for _, _, ln in sample.annotation.all_lines() if ln.text.strip() and ln.polygon]
+        from collections import Counter
+
+        items = [
+            (ln.text.strip(), polygon_to_bbox(ln.polygon))
+            for _, _, ln in sample.annotation.all_lines(include_illegible_empty=False)
+            if ln.text.strip() and ln.polygon
+        ]
         if len(items) < 2:
-            return self._make_vqa_reading_order(tid, sample, img_size, tc, rng)
-        pairs = []
+            return self._make_region_ocr(tid, sample, img_size, tc, rng, None)
+
+        text_counts = Counter(t for t, _ in items)
+        pairs: list[tuple[str, str, float]] = []
         for i, (t1, b1) in enumerate(items):
+            if text_counts[t1] != 1 or len(t1) < 3 or not b1 or (b1[3] - b1[1]) < 1.2:
+                continue
+            w1 = max(1e-3, b1[2] - b1[0])
+            below_cands: list[tuple[float, str]] = []
             for j, (t2, b2) in enumerate(items):
-                if i == j or t1 == t2 or not b1 or not b2:
+                if i == j or t1 == t2 or not b2 or len(t2) < 3 or (b2[3] - b2[1]) < 1.2:
                     continue
+                w2 = max(1e-3, b2[2] - b2[0])
                 x_ov = min(b1[2], b2[2]) - max(b1[0], b2[0])
-                if x_ov > 0 and 0 < (b2[1] - b1[3]) < 15.0:
-                    pairs.append((t1, t2, b2[1] - b1[3]))
+                gap = b2[1] - b1[3]
+                if x_ov >= 0.50 * min(w1, w2) and 0.0 < gap < 10.0:
+                    below_cands.append((gap, t2))
+            if not below_cands:
+                continue
+            below_cands.sort(key=lambda x: x[0])
+            # Require unambiguous unique closest line below (no competing neighbor within 3.0%)
+            if len(below_cands) >= 2 and (below_cands[1][0] - below_cands[0][0]) < 3.0:
+                continue
+            if text_counts[below_cands[0][1]] == 1:
+                pairs.append((t1, below_cands[0][1], below_cands[0][0]))
+
         if not pairs:
-            return self._make_vqa_reading_order(tid, sample, img_size, tc, rng)
+            return self._make_region_ocr(tid, sample, img_size, tc, rng, None)
         pairs.sort(key=lambda x: x[2])
         top_txt, bot_txt, _ = rng.choice(pairs[: max(1, len(pairs) // 2)])
         ask_below = rng.random() < 0.65
@@ -514,7 +561,7 @@ class TaskGenerator:
                 if obj.language:
                     cands.append(("language", txt, obj.language))
         if not cands:
-            return self._make_vqa_reading_order(tid, sample, img_size, tc, rng)
+            return self._make_spot_text(tid, sample, img_size, tc, rng)
         kind, txt, val = rng.choice(cands)
         if kind == "color":
             return TaskSpec(
@@ -546,37 +593,98 @@ class TaskGenerator:
     # ---- Phase 2 New Tasks ----
 
     def _make_vqa_grounded(self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random) -> TaskSpec:
-        """Provenance-grounded VQA: requires both the answer AND its tight [0, 1000] evidence_box."""
-        items = [
+        """Provenance-grounded VQA: unambiguous question + tight [0, 1000] evidence_box."""
+        import re
+        from collections import Counter
+
+        raw_items = [
             (obj, ln.text.strip(), polygon_to_bbox(ln.polygon))
-            for _, obj, ln in sample.annotation.all_lines()
+            for _, obj, ln in sample.annotation.all_lines(include_illegible_empty=False)
             if ln.text.strip() and ln.polygon
         ]
+        # Filter out microscopic/unreadable boxes (< 1.2% height or < 2.0% width)
+        items = [
+            (obj, txt, bb)
+            for obj, txt, bb in raw_items
+            if bb is not None and len(txt) >= 3 and (bb[3] - bb[1]) >= 1.2 and (bb[2] - bb[0]) >= 2.0
+        ]
         if not items:
-            return self._make_vqa_reading_order(tid, sample, img_size, tc, rng)
+            items = [(obj, txt, bb) for obj, txt, bb in raw_items if bb is not None]
+        if not items:
+            return self._make_region_ocr(tid, sample, img_size, tc, rng, None)
+
+        text_counts = Counter(txt for _, txt, _ in items)
+        token_line_counts: Counter[str] = Counter()
+        line_tokens: list[list[str]] = []
+        for _, txt, _ in items:
+            toks = list(dict.fromkeys(w for w in re.findall(r"[^\s,.;:!?()\[\]\"']+", txt) if len(w) >= 4))
+            line_tokens.append(toks)
+            for w in toks:
+                token_line_counts[w.lower()] += 1
 
         sub_choices: list[tuple[str, str, tuple[float, float, float, float], str]] = []
-        # 1. Reading order first/last with provenance
-        _, first_t, first_bb = items[0]
-        if first_bb:
-            sub_choices.append(("What is the first readable line of text in reading order?", first_t, first_bb, "text"))
-        _, last_t, last_bb = items[-1]
-        if last_bb and len(items) > 1:
-            sub_choices.append(("What is the last readable line of text in reading order?", last_t, last_bb, "text"))
-        # 2. Spatial neighbor with provenance
-        for i, (_, t1, b1) in enumerate(items):
-            for j, (_, t2, b2) in enumerate(items):
-                if i == j or t1 == t2 or not b1 or not b2:
-                    continue
-                if min(b1[2], b2[2]) - max(b1[0], b2[0]) > 0 and 0 < (b2[1] - b1[3]) < 15.0:
-                    sub_choices.append((f'What text line appears directly below "{t1}"?', t2, b2, "text"))
-                    break
-        # 3. Color attribute with provenance
+
+        # 1. Unique-token grounded lookup (100% unambiguous on ANY document or wild scene)
+        unique_tok_cands = []
+        for (_, txt, bb), toks in zip(items, line_tokens):
+            uniq = [w for w in toks if token_line_counts[w.lower()] == 1 and w != txt]
+            if uniq and len(txt) >= 5:
+                tok = rng.choice(uniq)
+                unique_tok_cands.append((
+                    f'Locate the text line containing "{tok}" and transcribe that full line verbatim with its tight evidence_box.',
+                    txt, bb, "text",
+                ))
+        if unique_tok_cands:
+            sub_choices.append(rng.choice(unique_tok_cands))
+            sub_choices.append(rng.choice(unique_tok_cands))
+
+        # 2. Region-anchored grounded OCR (coarse padded box -> exact text + tight evidence_box)
+        region_cands = []
+        for _, txt, bb in items:
+            x0, y0, x1, y1 = bb
+            cx0 = max(0, int(round(x0 * 10)) - 25)
+            cy0 = max(0, int(round(y0 * 10)) - 20)
+            cx1 = min(1000, int(round(x1 * 10)) + 25)
+            cy1 = min(1000, int(round(y1 * 10)) + 20)
+            # Ensure no other line has its center inside the same coarse cue box
+            cx0_f, cy0_f, cx1_f, cy1_f = cx0 / 10.0, cy0 / 10.0, cx1 / 10.0, cy1 / 10.0
+            others = sum(
+                1 for _, _, ob in items
+                if ob is not bb and cx0_f <= (ob[0] + ob[2]) / 2.0 <= cx1_f and cy0_f <= (ob[1] + ob[3]) / 2.0 <= cy1_f
+            )
+            if others == 0:
+                region_cands.append((
+                    f"What exact text line appears inside the region [{cx0}, {cy0}, {cx1}, {cy1}] (normalized 0..1000)?",
+                    txt, bb, "text",
+                ))
+        if region_cands:
+            sub_choices.append(rng.choice(region_cands))
+            sub_choices.append(rng.choice(region_cands))
+
+        # 3. Unambiguous color attribute with provenance (large enough box + unique text)
         for obj, txt, bb in items:
             cols = obj.colors or []
-            if cols and bb:
+            if cols and text_counts[txt] == 1 and (bb[3] - bb[1]) >= 2.0:
                 sub_choices.append((f'What is the color of the text "{txt}"? (hex code or basic color name)', cols[0], bb, "color"))
                 break
+
+        # 4. Strict document-only reading-order first/last (clean A* docs with <=3 blocks, non-numeric, >=1.5% tall)
+        if sample.code.startswith("A") and len(sample.annotation.objects) <= 3:
+            _, first_t, first_bb = items[0]
+            if len(first_t) >= 5 and not first_t.replace(".", "").isdigit() and (first_bb[3] - first_bb[1]) >= 1.5:
+                sub_choices.append(("What is the first readable line of text in reading order?", first_t, first_bb, "text"))
+
+        if not sub_choices:
+            # Guaranteed unambiguous fallback: region-anchored pick on largest readable line
+            _, txt, bb = max(items, key=lambda x: (x[2][2] - x[2][0]) * (x[2][3] - x[2][1]))
+            cx0 = max(0, int(round(bb[0] * 10)) - 15)
+            cy0 = max(0, int(round(bb[1] * 10)) - 15)
+            cx1 = min(1000, int(round(bb[2] * 10)) + 15)
+            cy1 = min(1000, int(round(bb[3] * 10)) + 15)
+            sub_choices.append((
+                f"What exact text line appears inside the region [{cx0}, {cy0}, {cx1}, {cy1}] (normalized 0..1000)?",
+                txt, bb, "text",
+            ))
 
         question, ans, ev_bb, ans_kind = rng.choice(sub_choices)
         ev_1000 = [int(round(v * 10)) for v in ev_bb]

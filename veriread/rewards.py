@@ -346,6 +346,7 @@ class RewardEngine:
 
         # Strict JSON Schema check when requested
         schema_errors: list[str] = []
+        schema_fmt_r = 1.0
         if task.json_schema is not None:
             try:
                 parsed_raw = parse_json_lenient(prediction)
@@ -353,19 +354,25 @@ class RewardEngine:
             except Exception as e:
                 schema_errors = [f"JSON parse error: {e}"]
             if schema_errors:
-                t_bonus, t_det = _compute_grounded_tool_bonus(task, 0.0, tool_calls_used, tool_history)
-                return RewardBreakdown(
-                    total=max(0.0, min(1.0, len_pen + t_bonus)),
-                    format_reward=0.0,
-                    tool_bonus=t_bonus,
-                    length_penalty=len_pen,
-                    details={
-                        "schema_valid": False,
-                        "schema_errors": schema_errors[:5],
-                        "repetition_loop": is_loop,
-                        **t_det,
-                    },
-                )
+                # Soften minor numeric-bound overflows (e.g. bbox coord slightly > width/1000)
+                # so the model still gets text/geometry gradient instead of a hard 0.0 cliff.
+                only_numeric_bounds = all(("< minimum " in e or "> maximum " in e) for e in schema_errors)
+                if only_numeric_bounds:
+                    schema_fmt_r = 0.70
+                else:
+                    t_bonus, t_det = _compute_grounded_tool_bonus(task, 0.0, tool_calls_used, tool_history)
+                    return RewardBreakdown(
+                        total=max(0.0, min(1.0, len_pen + t_bonus)),
+                        format_reward=0.0,
+                        tool_bonus=t_bonus,
+                        length_penalty=len_pen,
+                        details={
+                            "schema_valid": False,
+                            "schema_errors": schema_errors[:5],
+                            "repetition_loop": is_loop,
+                            **t_det,
+                        },
+                    )
 
         pred_ann, fmt_ok, err = parse_prediction_to_annotation(
             prediction, task.output_format, img_size=task.image_size, dynamic_spec=task.dynamic_spec
@@ -499,46 +506,49 @@ class RewardEngine:
 
         # Task-appropriate weighting
         if task.output_format == "json_canonical":
-            base_total = 0.10 * 1.0 + 0.35 * text_reward + 0.30 * geom_reward + 0.10 * grp_reward + 0.15 * attr_reward
+            base_total = 0.10 * schema_fmt_r + 0.35 * text_reward + 0.30 * geom_reward + 0.10 * grp_reward + 0.15 * attr_reward
         elif task.output_format == "json_schema_strict":
             if has_geom and has_attrs:
-                base_total = 0.20 * 1.0 + 0.35 * text_reward + 0.35 * geom_reward + 0.10 * attr_reward
+                base_total = 0.20 * schema_fmt_r + 0.35 * text_reward + 0.35 * geom_reward + 0.10 * attr_reward
             elif has_geom:
-                base_total = 0.20 * 1.0 + 0.40 * text_reward + 0.40 * geom_reward
+                base_total = 0.20 * schema_fmt_r + 0.40 * text_reward + 0.40 * geom_reward
             else:
-                base_total = 0.20 * 1.0 + 0.80 * text_reward
+                base_total = 0.20 * schema_fmt_r + 0.80 * text_reward
         elif has_geom and has_attrs:
-            base_total = 0.12 * 1.0 + 0.43 * text_reward + 0.35 * geom_reward + 0.10 * attr_reward
+            base_total = 0.12 * schema_fmt_r + 0.43 * text_reward + 0.35 * geom_reward + 0.10 * attr_reward
         elif has_geom:
-            base_total = 0.15 * 1.0 + 0.45 * text_reward + 0.40 * geom_reward
+            base_total = 0.15 * schema_fmt_r + 0.45 * text_reward + 0.40 * geom_reward
         elif has_attrs:
-            base_total = 0.15 * 1.0 + 0.70 * text_reward + 0.15 * attr_reward
+            base_total = 0.15 * schema_fmt_r + 0.70 * text_reward + 0.15 * attr_reward
         else:
-            base_total = 0.15 * 1.0 + 0.85 * text_reward
+            base_total = 0.15 * schema_fmt_r + 0.85 * text_reward
 
         t_bonus, t_det = _compute_grounded_tool_bonus(task, base_total, tool_calls_used, tool_history)
         total = max(0.0, min(1.0, base_total + t_bonus + len_pen))
+        det: dict[str, Any] = {
+            "page_sim": round(page_sim, 3),
+            "recall_f1": round(recall_f1, 3),
+            "mean_poly_iou": round(mean_poly_iou, 3),
+            "mask_iou": round(mask_iou, 3),
+            "gt_lines": len(gt_lines),
+            "pred_lines": len(pr_lines),
+            "schema_valid": (not schema_errors) if task.json_schema is not None else None,
+            "repetition_loop": is_loop,
+            **unit_det,
+            **t_det,
+        }
+        if schema_errors:
+            det["schema_errors"] = schema_errors[:5]
         return RewardBreakdown(
             total=total,
-            format_reward=1.0,
+            format_reward=schema_fmt_r,
             text_reward=text_reward,
             geometry_reward=geom_reward,
             grouping_reward=grp_reward,
             attribute_reward=attr_reward,
             tool_bonus=t_bonus,
             length_penalty=len_pen,
-            details={
-                "page_sim": round(page_sim, 3),
-                "recall_f1": round(recall_f1, 3),
-                "mean_poly_iou": round(mean_poly_iou, 3),
-                "mask_iou": round(mask_iou, 3),
-                "gt_lines": len(gt_lines),
-                "pred_lines": len(pr_lines),
-                "schema_valid": True if task.json_schema is not None else None,
-                "repetition_loop": is_loop,
-                **unit_det,
-                **t_det,
-            },
+            details=det,
         )
 
     def _score_attributes(
