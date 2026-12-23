@@ -53,6 +53,43 @@ def _norm_compact(s: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", s or "")).lower()
 
 
+_TOKEN_RE = re.compile(r"\w+|[^\w\s]")
+
+
+def _fast_long_char_ratio(sa: str, sb: str, la: int, lb: int) -> float:
+    """Fast token-anchored char-level similarity for long (>4000 char) texts."""
+    ta = _TOKEN_RE.findall(sa)
+    tb = _TOKEN_RE.findall(sb)
+    if not ta or not tb:
+        return 0.0
+    sm = SequenceMatcher(None, ta, tb, autojunk=False)
+    matched = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "equal":
+            matched += sum(len(t) for t in ta[i1:i2])
+        elif tag == "replace":
+            sub_a = "".join(ta[i1:i2])
+            sub_b = "".join(tb[j1:j2])
+            if not sub_a or not sub_b:
+                continue
+            if max(len(sub_a), len(sub_b)) <= 2000:
+                matched += sum(
+                    blk.size
+                    for blk in SequenceMatcher(None, sub_a, sub_b, autojunk=False).get_matching_blocks()
+                )
+            else:
+                step = 1000
+                for off in range(0, min(len(sub_a), len(sub_b)), step):
+                    ca = sub_a[off : off + step]
+                    cb = sub_b[off : off + step]
+                    matched += sum(
+                        blk.size
+                        for blk in SequenceMatcher(None, ca, cb, autojunk=False).get_matching_blocks()
+                    )
+    denom = la + lb
+    return min(1.0, (2.0 * matched) / denom) if denom > 0 else 1.0
+
+
 def _text_sim(a: str, b: str) -> float:
     na, nb = _norm_compact(a), _norm_compact(b)
     if not na and not nb:
@@ -69,7 +106,10 @@ def _text_sim(a: str, b: str) -> float:
             else SequenceMatcher(None, sa, sb, autojunk=False).ratio()
         )
         return 0.85 + 0.15 * exact_sim
-    compact_sim = SequenceMatcher(None, na, nb, autojunk=False).ratio()
+    if max(len(na), len(nb)) > 4000:
+        compact_sim = _fast_long_char_ratio(sa.lower(), sb.lower(), len(na), len(nb))
+    else:
+        compact_sim = SequenceMatcher(None, na, nb, autojunk=False).ratio()
     exact_sim = (
         SequenceMatcher(None, sa.split(" "), sb.split(" "), autojunk=False).ratio()
         if max(len(sa), len(sb)) > 4000
@@ -256,10 +296,11 @@ def _greedy_match_lines(
         if pna:
             p_by_na.setdefault(pna, []).append(pi)
 
+    has_pred_polys = any(p[4] is not None for p in pr_pre)
     fast_cands: list[tuple[float, int, int, float, float]] = []
     seen_fast: set[tuple[int, int]] = set()
     for gi, (gna, gsa, gha, gbg, gbb, gpoly) in enumerate(gt_pre):
-        if gpoly and gbb:
+        if gpoly and gbb and has_pred_polys:
             gx0, gy0, gx1, gy1 = gbb
             for pi, (pna, psa, pha, pbg, pbb, ppoly) in enumerate(pr_pre):
                 if not pbb or pbb[2] <= gx0 or pbb[0] >= gx1 or pbb[3] <= gy0 or pbb[1] >= gy1:
@@ -276,7 +317,9 @@ def _greedy_match_lines(
             for pi in p_by_na.get(gna, ()):
                 pna, psa, pha, pbg, pbb, ppoly = pr_pre[pi]
                 ts = 1.0 if gsa == psa else _text_sim_pre(gna, gsa, gha, pna, psa, pha)
-                fast_cands.append((ts, gi, pi, 0.0, ts))
+                # Tiny proximity tie-breaker preserves reading order for identical lines
+                prox = 1e-6 / (1.0 + abs(gi - pi))
+                fast_cands.append((ts + prox, gi, pi, 0.0, ts))
                 seen_fast.add((gi, pi))
     fast_cands.sort(key=lambda x: -x[0])
     for _, gi, pi, iou, ts in fast_cands:
@@ -316,7 +359,7 @@ def _greedy_match_lines(
             else:
                 if gna != pna and len(gna) >= 10 and len(pna) >= 10:
                     bg_tot = len(gbg) + len(pbg)
-                    if bg_tot > 0 and (2.0 * len(gbg & pbg)) / bg_tot < 0.12:
+                    if bg_tot > 0 and (2.0 * len(gbg & pbg)) / bg_tot < 0.18:
                         continue
                 ts = _text_sim_pre(gna, gsa, gha, pna, psa, pha, min_thresh=0.35)
                 if ts >= 0.35:
