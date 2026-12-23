@@ -9,14 +9,45 @@ from .schema import OCRAnnotation, polygon_to_bbox
 
 # ---- Reliable Numeric Extraction ----
 
-_CURRENCY_RE = re.compile(r"(?P<sym>[$€£¥])\s*(?P<val>\d{1,6}(?:,\d{3})*(?:\.\d{1,2})?)")
+_CURRENCY_RE = re.compile(
+    r"(?P<sym>[$€£¥])\s*(?P<val>\d{1,3}(?:[.,]\d{3})+(?:[.,]\d{1,2})?|\d{1,6}(?:[.,]\d{1,2})?)(?!\d)"
+)
 _PERCENT_RE = re.compile(r"(?<!\w)(?P<val>\d{1,3}(?:\.\d{1,2})?)\s*%")
-_YEAR_RE = re.compile(r"(?<!\d)(?P<val>1[89]\d{2}|20\d{2})(?!\d)")
+_YEAR_RE = re.compile(r"(?<![\d#$€£¥])(?P<val>1[89]\d{2}|20\d{2})(?!\d|\s*(?:px|mm|cm|km|kg|mg|ml|gb|mb|m|ft|w|v|hz|%)\b)", re.IGNORECASE)
+_YEAR_CONTEXT_RE = re.compile(
+    r"(?:\b(?:year|born|died|est\.?|since|founded|circa|issued|expires?|dated?|published|edition|anniversary|"
+    r"jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|"
+    r"oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b|©|\b\d{1,2}[/\-.]\d{1,2}[/\-.](?:1[89]|20)\d{2}\b|\b(?:1[89]|20)\d{2}[/\-.]\d{1,2}[/\-.]\d{1,2}\b)",
+    re.IGNORECASE,
+)
 _UNIT_RE = re.compile(
     r"(?<!\w)(?P<val>\d{1,5}(?:\.\d{1,2})?)\s*(?P<unit>km/h|mph|km|kg|ml|mg|cm|mm|gb|mb)\b",
     re.IGNORECASE,
 )
 _TOTAL_WORD_RE = re.compile(r"\b(total|subtotal|sub-total|balance|amount due|grand total|tax|sum)\b", re.IGNORECASE)
+
+
+def _parse_currency_number(raw: str) -> float | None:
+    s = raw.strip()
+    if "," in s and "." in s:
+        # Whichever separator appears last is the decimal mark
+        if s.rfind(",") > s.rfind("."):
+            s = s.replace(".", "").replace(",", ".")
+        else:
+            s = s.replace(",", "")
+    elif "," in s:
+        # European decimal comma (e.g. "2,90" or "12,5") vs thousands separator ("1,000")
+        parts = s.split(",")
+        if len(parts) == 2 and len(parts[1]) in (1, 2):
+            s = parts[0] + "." + parts[1]
+        elif all(len(p) == 3 for p in parts[1:]):
+            s = "".join(parts)
+        else:
+            return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
 
 
 def _fmt_num(x: float) -> str:
@@ -44,8 +75,9 @@ def extract_numeric_reasoning_candidates(ann: OCRAnnotation) -> list[dict[str, A
             has_total_line = True
         for m in _CURRENCY_RE.finditer(txt):
             sym = m.group("sym")
-            val = float(m.group("val").replace(",", ""))
-            by_sym.setdefault(sym, []).append((val, txt, bb))
+            val = _parse_currency_number(m.group("val"))
+            if val is not None:
+                by_sym.setdefault(sym, []).append((val, txt, bb))
     for sym, items in by_sym.items():
         if len(items) >= 2:
             vals = [v for v, _, _ in items]
@@ -74,10 +106,12 @@ def extract_numeric_reasoning_candidates(ann: OCRAnnotation) -> list[dict[str, A
             "evidence_boxes": [b for _, b in pcts if b],
         })
 
-    # 3. Years
+    # 3. Years (require date/year context on the line to avoid matching order/model/pixel numbers)
     years: list[tuple[int, tuple[float, float, float, float] | None]] = []
     seen_y: set[int] = set()
     for txt, bb in lines:
+        if not _YEAR_CONTEXT_RE.search(txt):
+            continue
         for m in _YEAR_RE.finditer(txt):
             yv = int(m.group("val"))
             if yv not in seen_y:

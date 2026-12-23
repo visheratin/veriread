@@ -425,7 +425,32 @@ class TaskGenerator:
             q_str = rng.choice(lines)
             ans = "yes"
         else:
-            q_str = rng.choice(_NEGATIVE_DECOYS)
+            full_low = "\n".join(lines).lower()
+            q_str = ""
+            if lines:
+                # Generate realistic in-domain negative by perturbing a real line from the image
+                for _ in range(12):
+                    base = rng.choice(lines)
+                    chars = list(base)
+                    digit_idxs = [i for i, c in enumerate(chars) if c.isdigit()]
+                    alpha_idxs = [i for i, c in enumerate(chars) if c.isascii() and c.isalpha()]
+                    if digit_idxs:
+                        for i in rng.sample(digit_idxs, k=min(len(digit_idxs), rng.randint(1, 3))):
+                            chars[i] = str((int(chars[i]) + rng.randint(1, 8)) % 10)
+                    elif len(alpha_idxs) >= 3:
+                        for i in rng.sample(alpha_idxs, k=min(len(alpha_idxs), rng.randint(2, 4))):
+                            c = chars[i]
+                            pool = "bcdfghjklmnpqrstvwxz" if c.lower() not in "aeiou" else "aeiou"
+                            rep = rng.choice([x for x in pool if x != c.lower()] or ["x"])
+                            chars[i] = rep.upper() if c.isupper() else rep
+                    else:
+                        chars.append(str(rng.randint(10, 99)))
+                    cand = "".join(chars).strip()
+                    if cand and cand.lower() not in full_low and cand not in _NEGATIVE_DECOYS:
+                        q_str = cand
+                        break
+            if not q_str:
+                q_str = f"{rng.choice(_NEGATIVE_DECOYS)}-{rng.randint(100, 999)}"
             ans = "no"
         return TaskSpec(
             task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -638,21 +663,31 @@ class TaskGenerator:
             sub_choices.append(rng.choice(unique_tok_cands))
             sub_choices.append(rng.choice(unique_tok_cands))
 
-        # 2. Region-anchored grounded OCR (coarse padded box -> exact text + tight evidence_box)
+        # 2. Region-anchored grounded OCR (coarse asymmetric padded box -> exact text + tight evidence_box)
         region_cands = []
         for _, txt, bb in items:
             x0, y0, x1, y1 = bb
-            cx0 = max(0, int(round(x0 * 10)) - 25)
-            cy0 = max(0, int(round(y0 * 10)) - 20)
-            cx1 = min(1000, int(round(x1 * 10)) + 25)
-            cy1 = min(1000, int(round(y1 * 10)) + 20)
-            # Ensure no other line has its center inside the same coarse cue box
-            cx0_f, cy0_f, cx1_f, cy1_f = cx0 / 10.0, cy0 / 10.0, cx1 / 10.0, cy1 / 10.0
-            others = sum(
-                1 for _, _, ob in items
-                if ob is not bb and cx0_f <= (ob[0] + ob[2]) / 2.0 <= cx1_f and cy0_f <= (ob[1] + ob[3]) / 2.0 <= cy1_f
-            )
-            if others == 0:
+            # Try asymmetric random padding so shrinking by a fixed constant cannot recover evidence_box
+            chosen_box = None
+            for _ in range(4):
+                pl = rng.randint(12, 85)
+                pt = rng.randint(10, 65)
+                pr = rng.randint(12, 85)
+                pb = rng.randint(10, 65)
+                cx0 = max(0, int(round(x0 * 10)) - pl)
+                cy0 = max(0, int(round(y0 * 10)) - pt)
+                cx1 = min(1000, int(round(x1 * 10)) + pr)
+                cy1 = min(1000, int(round(y1 * 10)) + pb)
+                cx0_f, cy0_f, cx1_f, cy1_f = cx0 / 10.0, cy0 / 10.0, cx1 / 10.0, cy1 / 10.0
+                others = sum(
+                    1 for _, _, ob in items
+                    if ob is not bb and cx0_f <= (ob[0] + ob[2]) / 2.0 <= cx1_f and cy0_f <= (ob[1] + ob[3]) / 2.0 <= cy1_f
+                )
+                if others == 0:
+                    chosen_box = (cx0, cy0, cx1, cy1)
+                    break
+            if chosen_box is not None:
+                cx0, cy0, cx1, cy1 = chosen_box
                 region_cands.append((
                     f"What exact text line appears inside the region [{cx0}, {cy0}, {cx1}, {cy1}] (normalized 0..1000)?",
                     txt, bb, "text",
@@ -675,12 +710,12 @@ class TaskGenerator:
                 sub_choices.append(("What is the first readable line of text in reading order?", first_t, first_bb, "text"))
 
         if not sub_choices:
-            # Guaranteed unambiguous fallback: region-anchored pick on largest readable line
+            # Guaranteed unambiguous fallback: asymmetric region-anchored pick on largest readable line
             _, txt, bb = max(items, key=lambda x: (x[2][2] - x[2][0]) * (x[2][3] - x[2][1]))
-            cx0 = max(0, int(round(bb[0] * 10)) - 15)
-            cy0 = max(0, int(round(bb[1] * 10)) - 15)
-            cx1 = min(1000, int(round(bb[2] * 10)) + 15)
-            cy1 = min(1000, int(round(bb[3] * 10)) + 15)
+            cx0 = max(0, int(round(bb[0] * 10)) - rng.randint(10, 60))
+            cy0 = max(0, int(round(bb[1] * 10)) - rng.randint(10, 50))
+            cx1 = min(1000, int(round(bb[2] * 10)) + rng.randint(10, 60))
+            cy1 = min(1000, int(round(bb[3] * 10)) + rng.randint(10, 50))
             sub_choices.append((
                 f"What exact text line appears inside the region [{cx0}, {cy0}, {cx1}, {cy1}] (normalized 0..1000)?",
                 txt, bb, "text",
@@ -819,9 +854,56 @@ class TaskGenerator:
         )
 
     def _make_vqa_unanswerable(self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random) -> TaskSpec:
-        """Abstention VQA: asks about information provably absent from the image."""
-        question = build_unanswerable_question(sample.annotation, rng)
+        """Balanced abstention VQA: ~50% provably unanswerable, ~50% answerable on the exact same prompt template."""
+        lines = [ln.text.strip() for _, _, ln in sample.annotation.all_lines() if len(ln.text.strip()) >= 4]
+        make_answerable = bool(lines) and (rng.random() < 0.50)
         use_json = tc >= 0.45 and rng.random() < 0.5
+
+        if make_answerable:
+            # Build an unambiguous answerable question from the actual image text
+            import re
+            from collections import Counter
+
+            tok_counts: Counter[str] = Counter()
+            line_toks: list[tuple[str, list[str]]] = []
+            for ln_txt in lines:
+                toks = list(dict.fromkeys(w for w in re.findall(r"[^\s,.;:!?()\[\]\"']+", ln_txt) if len(w) >= 4))
+                line_toks.append((ln_txt, toks))
+                for w in toks:
+                    tok_counts[w.lower()] += 1
+            uniq_cands = [
+                (ln_txt, w)
+                for ln_txt, toks in line_toks
+                for w in toks
+                if tok_counts[w.lower()] == 1 and w != ln_txt
+            ]
+            if uniq_cands:
+                ans_txt, cue = rng.choice(uniq_cands)
+                question = f'What is the full text line containing "{cue}" in this image?'
+            else:
+                ans_txt = lines[0]
+                question = "What is the first readable line of text in this image?"
+
+            if use_json:
+                return TaskSpec(
+                    task_id=tid, sample_id=sample.sample_id, code=sample.code,
+                    image_path=str(sample.image_path), image_size=img_size,
+                    task_type="vqa_unanswerable", output_format="vqa_json",
+                    prompt=pick_prompt(VQA_UNANSWERABLE_JSON_PROMPTS, rng, question=question),
+                    image_complexity=sample.complexity.score, task_complexity=tc,
+                    target_vqa={"kind": "unanswerable_json", "answerable": True, "answer": ans_txt},
+                    target_text=json.dumps({"answerable": True, "answer": ans_txt}, ensure_ascii=False),
+                )
+            return TaskSpec(
+                task_id=tid, sample_id=sample.sample_id, code=sample.code,
+                image_path=str(sample.image_path), image_size=img_size,
+                task_type="vqa_unanswerable", output_format="vqa_short",
+                prompt=pick_prompt(VQA_UNANSWERABLE_PROMPTS, rng, question=question),
+                image_complexity=sample.complexity.score, task_complexity=tc,
+                target_vqa={"kind": "text", "answer": ans_txt},
+            )
+
+        question = build_unanswerable_question(sample.annotation, rng)
         if use_json:
             return TaskSpec(
                 task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -1009,8 +1091,10 @@ class TaskGenerator:
             target_str = rng.choice(_NEGATIVE_DECOYS)
             target_ann = OCRAnnotation(objects=[], no_text=True)
         else:
-            target_str, poly = rng.choice(lines)
-            target_ann = OCRAnnotation(objects=[Text(lines=[TextLine(text=target_str, polygon=poly)])])
+            target_str, _ = rng.choice(lines)
+            t_low = target_str.strip().lower()
+            matched_lns = [TextLine(text=t, polygon=p) for t, p in lines if t.strip().lower() == t_low]
+            target_ann = OCRAnnotation(objects=[Text(lines=matched_lns)])
         dspec = DynamicSchemaSpec(
             root_key="matches",
             text_key="text",

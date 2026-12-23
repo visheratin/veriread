@@ -234,25 +234,31 @@ class ToolResult:
 _XML_TOOL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
 
 
+def _coerce_tool_args(raw_args: Any) -> dict[str, Any]:
+    if isinstance(raw_args, str):
+        try:
+            raw_args = json.loads(raw_args)
+        except Exception:
+            return {}
+    if isinstance(raw_args, dict):
+        return dict(raw_args)
+    return {}
+
+
 def parse_tool_calls(action: str | dict[str, Any]) -> list[ToolCall]:
     """Parse tool calls from either an OpenAI/OpenRouter assistant message dict or raw text containing <tool_call> JSON."""
     calls: list[ToolCall] = []
     if isinstance(action, dict):
         if "name" in action and "arguments" in action:
-            args = action["arguments"]
-            if isinstance(args, str):
-                args = json.loads(args)
-            return [ToolCall(name=str(action["name"]), arguments=dict(args), call_id=action.get("id"))]
+            return [ToolCall(name=str(action["name"]), arguments=_coerce_tool_args(action["arguments"]), call_id=action.get("id"))]
         for tc in action.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
             fn = tc.get("function") or {}
-            args = fn.get("arguments") or {}
-            if isinstance(args, str):
-                try:
-                    args = json.loads(args)
-                except Exception:
-                    args = {}
+            if not isinstance(fn, dict):
+                continue
             if fn.get("name"):
-                calls.append(ToolCall(name=str(fn["name"]), arguments=dict(args), call_id=tc.get("id")))
+                calls.append(ToolCall(name=str(fn["name"]), arguments=_coerce_tool_args(fn.get("arguments")), call_id=tc.get("id")))
         if calls:
             return calls
         text = str(action.get("content") or "")
@@ -263,10 +269,7 @@ def parse_tool_calls(action: str | dict[str, Any]) -> list[ToolCall]:
         try:
             obj = json.loads(m.group(1))
             if isinstance(obj, dict) and obj.get("name"):
-                args = obj.get("arguments") or {}
-                if isinstance(args, str):
-                    args = json.loads(args)
-                calls.append(ToolCall(name=str(obj["name"]), arguments=dict(args)))
+                calls.append(ToolCall(name=str(obj["name"]), arguments=_coerce_tool_args(obj.get("arguments"))))
         except Exception:
             continue
     return calls
@@ -324,9 +327,9 @@ class VisualToolExecutor:
     ) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]]:
         target = im or self._orig
         W, H = target.size
-        scale = 100.0 if max(x0, y0, x1, y1) <= 100.0 and (x1 - x0) <= 100.0 and (y1 - y0) <= 100.0 and max(x1, y1) <= 100.0 else 1000.0
-        nx0, ny0 = max(0.0, min(100.0, x0 * 100.0 / scale)), max(0.0, min(100.0, y0 * 100.0 / scale))
-        nx1, ny1 = max(0.0, min(100.0, x1 * 100.0 / scale)), max(0.0, min(100.0, y1 * 100.0 / scale))
+        # Tool schemas always define normalized coordinates on the [0, 1000] grid
+        nx0, ny0 = max(0.0, min(100.0, x0 / 10.0)), max(0.0, min(100.0, y0 / 10.0))
+        nx1, ny1 = max(0.0, min(100.0, x1 / 10.0)), max(0.0, min(100.0, y1 / 10.0))
         if nx1 < nx0:
             nx0, nx1 = nx1, nx0
         if ny1 < ny0:
@@ -370,7 +373,7 @@ class VisualToolExecutor:
 
     def execute(self, call: ToolCall, turn: int = 0, encode_data_url: bool = True) -> ToolResult:
         name = call.name.strip()
-        args = call.arguments or {}
+        args = call.arguments if isinstance(call.arguments, dict) else {}
         def _enc(im: Image.Image) -> str | None:
             return encode_pil_data_url(im) if encode_data_url else None
 
@@ -381,8 +384,13 @@ class VisualToolExecutor:
                 )
                 scale = max(1.0, min(4.0, float(args.get("scale", 2.0))))
                 crop = self._orig.crop((px0, py0, px1, py1))
-                nw = min(1600, max(32, int(round(crop.width * scale))))
-                nh = min(1600, max(32, int(round(crop.height * scale))))
+                # Uniform scaling to preserve exact aspect ratio (never clamp width and height independently)
+                eff_scale = scale
+                max_dim = max(crop.width, crop.height)
+                if max_dim * eff_scale > 1600.0:
+                    eff_scale = 1600.0 / float(max_dim)
+                nw = max(1, int(round(crop.width * eff_scale)))
+                nh = max(1, int(round(crop.height * eff_scale)))
                 zoomed = crop.resize((nw, nh), Image.LANCZOS)
                 self._current = zoomed
                 rec = self._record(name, args, True, turn, box_norm100=nbox)

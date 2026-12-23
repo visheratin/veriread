@@ -29,8 +29,11 @@ def detect_repetition_loop(text: str, is_structured_json: bool = False) -> tuple
         return False, 0.0
 
     # 1. Consecutive identical chunk repetition (works for both JSON and plain text)
-    if _CONSEC_REPEAT_RE.search(s):
-        return True, 0.20
+    # Ignore pure punctuation/separator runs (dot leaders, underscores, dashes, rules).
+    for m in _CONSEC_REPEAT_RE.finditer(s):
+        chunk = m.group(1)
+        if re.search(r"[^\W_]", chunk):
+            return True, 0.20
 
     if is_structured_json:
         # For JSON outputs, only flag if identical non-trivial lines repeat heavily AND it's not valid JSON

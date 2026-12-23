@@ -307,16 +307,21 @@ def test_unanswerable_vqa(tmp_path: Path):
     assert eng.score(sp_short, "UNANSWERABLE").total == 1.0
     assert eng.score(sp_short, "support@example.com").total == 0.0
 
-    # Test JSON unanswerable variant
-    found_json = False
-    for s in range(20):
+    # Test both unanswerable and answerable JSON variants
+    found_unans_json = False
+    found_ans_json = False
+    for s in range(30):
         sp = gen.generate(sample, task_complexity=0.60, rng=random.Random(s), forced_task_type="vqa_unanswerable")
         if sp.output_format == "vqa_json":
-            found_json = True
-            assert eng.score(sp, '{"answerable": false, "answer": null}').total == 1.0
-            assert eng.score(sp, '{"answerable": true, "answer": "hallucinated"}').total == 0.0
-            break
-    assert found_json
+            if not sp.target_vqa.get("answerable", False):
+                found_unans_json = True
+                assert eng.score(sp, '{"answerable": false, "answer": null}').total == 1.0
+                assert eng.score(sp, '{"answerable": true, "answer": "hallucinated"}').total == 0.0
+            else:
+                found_ans_json = True
+                assert eng.score(sp, sp.target_text or "").total >= 0.99
+                assert eng.score(sp, '{"answerable": false, "answer": null}').total == 0.0
+    assert found_unans_json and found_ans_json
 
 
 def test_unit_test_ocr(tmp_path: Path):
@@ -604,7 +609,7 @@ def test_tinker_adapter_end_to_end(tmp_path: Path):
     s2 = asyncio.run(msg_env.step({"role": "assistant", "content": spec.target_text or ""}))
     assert s2.episode_done and s2.reward >= 0.95
     assert s2.metrics["episode/grounded_tool_hits"] == 1.0
-    assert s2.metrics["reward/tool_bonus"] > 0.0
+    assert s2.metrics["reward/tool_bonus"] == 0.0
     assert s2.metrics["episode/single_turn"] == 0.0
 
 

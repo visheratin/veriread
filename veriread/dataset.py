@@ -92,6 +92,25 @@ class OCRDataset:
                         qr = json.loads(ql)
                         if qr.get("exclude_train"):
                             excluded.add(str(qr["sample_id"]))
+        # Group-safe exclusion: collect group_ids of any explicitly excluded sample_ids
+        # so sibling pages from the same document cannot leak into training.
+        excluded_groups: set[str] = set()
+        if excluded:
+            for code in target_codes:
+                meta_p = data_root / code / "metadata.jsonl"
+                if not meta_p.exists():
+                    continue
+                with open(meta_p, encoding="utf-8") as f:
+                    for line in f:
+                        if not line.strip():
+                            continue
+                        r = json.loads(line)
+                        sid = f"{code}__{r['id']}"
+                        if sid in excluded:
+                            gid = r.get("group_id")
+                            if gid:
+                                excluded_groups.add(str(gid))
+
         samples: list[OCRSample] = []
 
         for code in target_codes:
@@ -110,13 +129,16 @@ class OCRDataset:
                     sid = f"{code}__{r['id']}"
                     if sid in excluded:
                         continue
+                    raw_gid = r.get("group_id")
+                    if raw_gid and str(raw_gid) in excluded_groups:
+                        continue
                     img_p = data_root / code / r["file_name"]
                     if not img_p.exists():
                         continue
                     ann = _load_row_annotation(r, root)
                     if ann is None:
                         continue
-                    gid = r.get("group_id") or f"{code}:{r['id']}"
+                    gid = raw_gid or f"{code}:{r['id']}"
                     sp = assign_group_split(gid, r.get("split_hint"))
                     if split and sp != split:
                         continue
@@ -184,11 +206,7 @@ class OCRDataset:
         codes: set[str] | None = None,
         token: str | None = None,
     ) -> "OCRDataset":
-        """Load directly from a Hugging Face Parquet dataset (e.g. `visheratin/veriread`).
-
-        Images are materialized lazily into `cache_dir` (default `~/.cache/veriread/<repo>/<split>`)
-        so visual tools (`crop_zoom`, `rotate_view`, etc.) can open them by filesystem path.
-        """
+        """Load directly from a Hugging Face Parquet dataset (e.g. `visheratin/veriread`)."""
         from datasets import load_dataset  # type: ignore[import-not-found]
 
         hf_ds = load_dataset(repo_id, split=split, token=token)

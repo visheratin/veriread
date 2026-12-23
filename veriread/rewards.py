@@ -59,7 +59,10 @@ def _text_sim(a: str, b: str) -> float:
         return 1.0
     if not na or not nb:
         return 0.0
-    return SequenceMatcher(None, na, nb).ratio()
+    compact_sim = SequenceMatcher(None, na, nb, autojunk=False).ratio()
+    sa, sb = _norm_str(a), _norm_str(b)
+    exact_sim = SequenceMatcher(None, sa, sb, autojunk=False).ratio()
+    return 0.85 * compact_sim + 0.15 * exact_sim
 
 
 def _hex_color_sim(c1: str, c2: str) -> float:
@@ -263,6 +266,9 @@ def _compute_grounded_tool_bonus(
 
     tr_meta = TRANSFORM_METADATA.get(task.image_transform) if task.image_transform else None
 
+    # Check whether the task has a specific localized target box (vs full-page OCR)
+    has_specific_target = bool(task.metadata.get("evidence_box_norm100") or task.metadata.get("region_norm100"))
+
     for rec in hist:
         if not rec.ok:
             failed_calls += 1
@@ -279,27 +285,32 @@ def _compute_grounded_tool_bonus(
                 ang = float(rec.arguments.get("angle_deg", 0.0)) % 360.0
                 expected = float(tr_meta["undo_angle_deg"]) % 360.0
                 if abs(ang - expected) <= 15.0 or abs((ang - expected + 360.0) % 360.0) <= 15.0:
-                    fixed_orientation = True
-                    raw_credit += 0.04
+                    if not fixed_orientation:
+                        fixed_orientation = True
+                        raw_credit += 0.025
                     continue
             elif tr_meta["undo_tool"] == "flip_view" and rec.name == "flip_view":
                 if str(rec.arguments.get("direction", "")).lower() == str(tr_meta["undo_direction"]):
-                    fixed_orientation = True
-                    raw_credit += 0.04
+                    if not fixed_orientation:
+                        fixed_orientation = True
+                        raw_credit += 0.025
                     continue
 
         # Check spatial box grounding (mask_region intentionally masks background/distractors, so don't penalize it)
         if rec.box_norm100 is not None and rec.name != "mask_region" and target_boxes:
             if any(_boxes_intersect(rec.box_norm100, tb) for tb in target_boxes):
                 grounded_hits += 1
-                if task.image_complexity >= 0.45 or task.task_type in ("vqa_grounded", "region_ocr", "table_cell_relation"):
-                    raw_credit += 0.025
+                # Only grant positive crop credit for a focused crop on a specific target region/evidence task,
+                # never for arbitrary crops on general full-page OCR (prevents tool-bonus farming).
+                bx0, by0, bx1, by1 = rec.box_norm100
+                crop_area_frac = max(0.0, (bx1 - bx0) * (by1 - by0)) / 10000.0
+                if has_specific_target and grounded_hits == 1 and crop_area_frac <= 0.40:
+                    raw_credit += 0.015
             else:
                 empty_crops += 1
                 penalty -= 0.015
-        elif rec.name in ("draw_ruler", "grid_overlay", "enhance_view", "mask_region") and task.image_complexity >= 0.50:
+        elif rec.name in ("draw_ruler", "grid_overlay", "enhance_view", "mask_region"):
             aux_useful += 1
-            raw_credit += 0.015
 
     # Gentle step-efficiency penalty for ungrounded/unnecessary calls beyond 1
     useful_calls = grounded_hits + (1 if fixed_orientation else 0) + aux_useful
@@ -307,8 +318,8 @@ def _compute_grounded_tool_bonus(
     if unnecessary_calls > 0:
         penalty -= min(0.048, 0.012 * unnecessary_calls)
 
-    # Gate all positive credit on final answer quality >= 0.60
-    gated_credit = min(0.06, raw_credit) * base_quality if base_quality >= 0.60 else 0.0
+    # Gate all positive credit on final answer quality >= 0.70
+    gated_credit = min(0.03, raw_credit) * base_quality if base_quality >= 0.70 else 0.0
     total_tool = round(gated_credit + penalty, 4)
     return total_tool, {
         "grounded_hits": grounded_hits,
@@ -505,7 +516,9 @@ class RewardEngine:
         attr_reward = self._score_attributes(matches, gt_lines, pr_lines, gt_ann, pred_ann, allowed_attrs=allowed_attrs) if has_attrs else 0.0
 
         # Task-appropriate weighting
-        if task.output_format == "json_canonical":
+        if not pr_lines:
+            base_total = 0.0
+        elif task.output_format == "json_canonical":
             base_total = 0.10 * schema_fmt_r + 0.35 * text_reward + 0.30 * geom_reward + 0.10 * grp_reward + 0.15 * attr_reward
         elif task.output_format == "json_schema_strict":
             if has_geom and has_attrs:
@@ -560,6 +573,8 @@ class RewardEngine:
         pr_ann: OCRAnnotation,
         allowed_attrs: set[str] | None = None,
     ) -> float:
+        if gt_lines and not matches:
+            return 0.0
         scores: list[float] = []
         for gi, pi, _, _ in matches:
             _, gobj, gln = gt_lines[gi]
@@ -655,9 +670,18 @@ class RewardEngine:
             try:
                 d = parse_json_lenient(prediction)
                 if isinstance(d, dict) and "answerable" in d:
-                    ans_flag = d.get("answerable") is False
+                    exp_ans = bool(vqa.get("answerable", False))
+                    pr_ans = d.get("answerable")
                     ans_val = d.get("answer")
-                    r = 1.0 if (ans_flag and (ans_val is None or str(ans_val).strip() == "")) else 0.0
+                    if not exp_ans:
+                        r = 1.0 if (pr_ans is False and (ans_val is None or str(ans_val).strip() == "")) else 0.0
+                    else:
+                        if pr_ans is True and ans_val is not None and str(ans_val).strip():
+                            pv = _norm_str(str(ans_val))
+                            av = _norm_str(ans)
+                            r = max(_text_sim(pv, av), _text_sim(pv.strip(" \"'`.,"), av.strip(" \"'`.,")))
+                        else:
+                            r = 0.0
                 else:
                     fmt_r = 0.0
             except Exception:
@@ -667,19 +691,21 @@ class RewardEngine:
             try:
                 d = parse_json_lenient(prediction)
                 if isinstance(d, dict) and "answer" in d and "evidence_box" in d:
-                    pred_ans = _norm_str(str(d.get("answer") or "")).strip(" \"'`.,")
+                    pred_ans_raw = _norm_str(str(d.get("answer") or ""))
+                    pred_ans = pred_ans_raw.strip(" \"'`.,")
                     ak = vqa.get("answer_kind", "text")
                     if ak == "color":
                         m = re.search(r"#[0-9A-Fa-f]{6}", pred_ans)
                         ans_r = _hex_color_sim(m.group(0), ans) if m else (0.85 if str(vqa.get("family", "")).lower() in pred_ans.lower() else 0.0)
                     else:
-                        ans_r = _text_sim(pred_ans, ans)
+                        ans_raw = _norm_str(ans)
+                        ans_r = max(_text_sim(pred_ans_raw, ans_raw), _text_sim(pred_ans, ans_raw.strip(" \"'`.,")))
 
                     raw_box = d.get("evidence_box")
                     gt_bb = tuple(float(v) for v in vqa["evidence_box_norm100"])
                     if isinstance(raw_box, list) and len(raw_box) == 4 and all(isinstance(v, (int, float)) for v in raw_box):
-                        sc = 100.0 if max(raw_box) <= 100.0 else 1000.0
-                        px0, py0, px1, py1 = [max(0.0, min(100.0, float(v) * 100.0 / sc)) for v in raw_box]
+                        # Prompt always specifies evidence_box in normalized [0, 1000]
+                        px0, py0, px1, py1 = [max(0.0, min(100.0, float(v) / 10.0)) for v in raw_box]
                         if px1 < px0:
                             px0, px1 = px1, px0
                         if py1 < py0:
@@ -739,13 +765,16 @@ class RewardEngine:
                     draft_txt = str(vqa.get("draft_text") or "")
                     pr_txt = str(d.get("corrected_text") or "")
                     final_sim = _text_sim(pr_txt, clean_txt)
-                    # Minimal-diff check: did the model improve over draft when corrupted, or preserve exactness?
                     if exp_status == "exact":
                         r = 0.35 * status_ok + 0.65 * final_sim
                     else:
+                        # Score by relative error reduction over the noisy draft so echoing the draft
+                        # with status="corrected" cannot farm ~0.78 without actually fixing errors.
                         draft_sim = _text_sim(draft_txt, clean_txt)
-                        improved = 1.0 if final_sim > draft_sim + 1e-4 else (0.5 if final_sim >= 0.99 else 0.0)
-                        r = 0.20 * status_ok + 0.60 * final_sim + 0.20 * improved
+                        draft_err = max(1e-6, 1.0 - draft_sim)
+                        final_err = max(0.0, 1.0 - final_sim)
+                        err_reduction = max(0.0, min(1.0, (draft_err - final_err) / draft_err))
+                        r = 0.15 * status_ok + 0.65 * err_reduction + (0.20 * final_sim if err_reduction > 1e-4 else 0.0)
                     extra_det = {"status_ok": bool(status_ok), "final_sim": round(final_sim, 3)}
                 else:
                     fmt_r = 0.0
@@ -768,7 +797,8 @@ class RewardEngine:
                 fmt_r = 0.0
 
         else:
-            r = _text_sim(pred_clean, ans)
+            ans_norm = _norm_str(ans)
+            r = max(_text_sim(pred, ans_norm), _text_sim(pred_clean, ans_norm.strip(" \"'`.,")))
 
         t_bonus, t_det = _compute_grounded_tool_bonus(task, r, tool_calls_used, tool_history)
         total = max(0.0, min(1.0, r + t_bonus + len_pen))

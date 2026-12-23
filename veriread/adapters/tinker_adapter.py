@@ -153,6 +153,8 @@ def _extract_tinker_tool_calls(message: dict[str, Any]) -> list[ToolCall]:
                 args = json.loads(args)
             except Exception:
                 args = {}
+        if not isinstance(args, dict):
+            args = {}
         if name:
             calls.append(ToolCall(name=str(name), arguments=dict(args), call_id=call_id))
     if calls:
@@ -314,7 +316,6 @@ class OCRMessageEnv(MessageEnv):
             self._executor = VisualToolExecutor(
                 self.task.image_path,
                 image_transform=self.task.image_transform,
-                max_orig_side=self.max_image_side,
             )
         return self._executor
 
@@ -854,18 +855,23 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
                 for x in items
             }
 
+        using_hf_dataset = False
         if self.is_manifest_jsonl:
             full_ds = OCRDataset.from_manifest_jsonl(self.dataset_root)
-        else:
+        elif (Path(self.dataset_root) / "data").is_dir():
             full_ds = OCRDataset.from_hf_local_mirror(
                 self.dataset_root,
                 gold_only=self.gold_only,
                 quality_flags_path=self.quality_flags_path,
                 exclude_sample_ids=exclude_ids,
             )
+        else:
+            using_hf_dataset = True
+            full_ds = OCRDataset.from_hf_dataset(self.dataset_root, split="train")
 
-        # When explicit test_set_305 exclusion is provided, all remaining clean images are train-eligible!
-        if exclude_ids:
+        # When explicit test_set_305 exclusion is provided (group-safe in from_hf_local_mirror),
+        # or when loading the pre-split HF "train" split, all remaining clean images are train-eligible.
+        if exclude_ids or using_hf_dataset:
             train_ds_raw = full_ds
         else:
             train_ds_raw = full_ds.filter_split("train")
@@ -907,6 +913,18 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
         test_rl: OCRRLDataset | None = None
         if self.eval_manifest_path and Path(self.eval_manifest_path).exists():
             eval_specs = load_eval_manifest(self.eval_manifest_path)
+            # If any eval_spec image_path doesn't exist locally (e.g. portable HF manifest), resolve by sample_id
+            if any(not Path(sp.image_path).exists() for sp in eval_specs):
+                test_lookup = {s.sample_id: str(s.image_path) for s in full_ds.samples}
+                if using_hf_dataset:
+                    try:
+                        hf_test = OCRDataset.from_hf_dataset(self.dataset_root, split="test")
+                        test_lookup.update({s.sample_id: str(s.image_path) for s in hf_test.samples})
+                    except Exception:
+                        pass
+                for sp in eval_specs:
+                    if not Path(sp.image_path).exists() and sp.sample_id in test_lookup:
+                        sp.image_path = test_lookup[sp.sample_id]
             test_rl = OCRRLDataset(
                 dataset=full_ds,
                 batch_size=self.eval_batch_size,

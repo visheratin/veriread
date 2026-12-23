@@ -203,7 +203,7 @@ def render_target(
                 continue
             joined = "\n".join(lns)
             if obj.type == "heading":
-                parts.append(f"# {' '.join(lns)}")
+                parts.append("\n".join(f"# {l}" for l in lns))
             elif obj.type == "list_item":
                 parts.append("\n".join(f"- {l}" if not l.startswith(("-", "*", "•")) else l for l in lns))
             elif obj.type == "code":
@@ -211,7 +211,10 @@ def render_target(
             elif obj.type == "formula":
                 parts.append(f"$$\n{joined}\n$$")
             elif obj.type == "kv_pair" and len(lns) >= 2:
-                parts.append(f"**{lns[0]}:** {' '.join(lns[1:])}")
+                if len(lns) == 2:
+                    parts.append(f"**{lns[0]}:** {lns[1]}")
+                else:
+                    parts.append(f"**{lns[0]}:**\n" + "\n".join(lns[1:]))
             else:
                 parts.append(joined)
         return "\n\n".join(parts)
@@ -483,13 +486,32 @@ def parse_prediction_to_annotation(
     if fmt in ("plain_text", "markdown"):
         if not s:
             return OCRAnnotation(objects=[], no_text=True), True, ""
-        # Strip markdown syntax minimally when building text lines
+        # Strip markdown syntax cleanly so render_target(..., "markdown") round-trips to 1.0
         blocks_raw = [b.strip() for b in re.split(r"\n\s*\n", s) if b.strip()]
         objs: list[Text] = []
         for b in blocks_raw:
             b_clean = re.sub(r"^```[a-zA-Z0-9_-]*\n|\n```$", "", b).strip()
             b_clean = re.sub(r"^\$\$\n|\n\$\$$", "", b_clean).strip()
-            lns = [TextLine(text=re.sub(r"^#{1,6}\s+", "", ln).strip()) for ln in b_clean.splitlines() if ln.strip()]
+            lns: list[TextLine] = []
+            for raw_ln in b_clean.splitlines():
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                if fmt == "markdown":
+                    ln = re.sub(r"^#{1,6}\s+", "", ln).strip()
+                    ln = re.sub(r"^[-*•]\s+", "", ln).strip()
+                    # Reverse render_target kv_pair: "**Key:** Val" or "**Key:**"
+                    m_kv = re.match(r"^\*\*(.+?):\*\*\s*(.+)$", ln)
+                    if m_kv:
+                        lns.append(TextLine(text=m_kv.group(1).strip()))
+                        lns.append(TextLine(text=m_kv.group(2).strip()))
+                        continue
+                    m_k_only = re.match(r"^\*\*(.+?):\*\*$", ln)
+                    if m_k_only:
+                        lns.append(TextLine(text=m_k_only.group(1).strip()))
+                        continue
+                if ln:
+                    lns.append(TextLine(text=ln))
             if lns:
                 objs.append(Text(lines=lns))
         return OCRAnnotation(objects=objs, no_text=(len(objs) == 0)), True, ""
