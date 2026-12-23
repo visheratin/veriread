@@ -336,7 +336,7 @@ class OCRMessageEnv(MessageEnv):
                 "image_transform": self.task.image_transform,
                 "prompt": self.task.prompt[:1600],
                 "target": (self.task.target_text or json.dumps(self.task.target_vqa, ensure_ascii=False))[:2400],
-                "final_answer": final_answer[:4000],
+                "final_answer": final_answer,
                 "truncated": truncated,
                 "turns": self._turn_trace,
                 "reward_breakdown": rb.to_dict(),
@@ -479,7 +479,7 @@ class OCRMessageEnv(MessageEnv):
             self._turn_trace.append({
                 "turn": self._turn,
                 "thinking": _extract_thinking_content(message)[:2000],
-                "text": raw_answer[:4000],
+                "text": raw_answer,
                 "tool_calls": [],
             })
 
