@@ -743,4 +743,114 @@ def test_unambiguous_vqa_and_schema_numeric_softening(tmp_path: Path):
     assert all(len(s.annotation.all_lines(include_illegible_empty=False)) <= 2 for s in small_ds.samples)
 
 
+def test_second_round_audit_invariants(tmp_path: Path):
+    import time
+    from veriread.tasks import _NEGATIVE_DECOYS
+    from veriread.tools import ToolCall, VisualToolExecutor
+
+    ds = _make_sample_dataset(tmp_path)
+    gen = TaskGenerator()
+    eng = RewardEngine()
+
+    # 1. vqa_rule_logic: time_range must not leak raw schedule, prohibition must balance yes/no
+    rule_s = ds.get("B1__rule_1")
+    prohib_ans = []
+    for i in range(80):
+        sp = gen.generate(rule_s, task_complexity=0.55, rng=random.Random(i), forced_task_type="vqa_rule_logic")
+        rk = sp.metadata.get("rule_kind")
+        if rk == "time_range":
+            assert sp.metadata["raw_rule"] not in sp.prompt
+        elif rk == "prohibition":
+            prohib_ans.append(sp.target_vqa["answer"])
+    assert "yes" in prohib_ans and "no" in prohib_ans
+
+    # 2. vqa_unanswerable: matched question templates appear for BOTH answerable & unanswerable
+    doc_s = ds.get("A1__easy_1")
+    ans_has_line_q = unans_has_line_q = False
+    for i in range(80):
+        sp = gen.generate(doc_s, task_complexity=0.60, rng=random.Random(i), forced_task_type="vqa_unanswerable")
+        is_ans = (sp.target_vqa.get("kind") == "text") or (sp.target_vqa.get("answerable") is True)
+        if "full text line containing" in sp.prompt:
+            if is_ans:
+                ans_has_line_q = True
+            else:
+                unans_has_line_q = True
+    assert ans_has_line_q and unans_has_line_q
+
+    # 3. spot_text negatives must not come verbatim from fixed _NEGATIVE_DECOYS
+    neg_seen = 0
+    for i in range(100):
+        sp = gen.generate(doc_s, task_complexity=0.80, rng=random.Random(i), forced_task_type="spot_text")
+        if sp.metadata.get("is_negative"):
+            neg_seen += 1
+            assert sp.metadata["query_text"] not in _NEGATIVE_DECOYS
+    assert neg_seen > 0
+
+    # 4. orientation_trap diagnose mode includes "normal"
+    oris = set()
+    for i in range(80):
+        sp = gen.generate(doc_s, task_complexity=0.70, rng=random.Random(i), forced_task_type="orientation_trap")
+        if sp.output_format == "vqa_json":
+            oris.add(sp.target_vqa["orientation"])
+    assert "normal" in oris and "rot90" in oris
+
+    # 5. Markdown preserves real GT bullets (• and *) and scores 1.0 on gold
+    img_p = tmp_path / "md_bullet.png"
+    Image.new("RGB", (800, 600), (255, 255, 255)).save(img_p)
+    b_ann = OCRAnnotation(objects=[
+        Text(type="list_item", lines=[
+            TextLine(text="• Bullet item one", polygon=[Point(x=10, y=10), Point(x=80, y=10), Point(x=80, y=12), Point(x=10, y=12)]),
+            TextLine(text="plain item two", polygon=[Point(x=10, y=14), Point(x=80, y=14), Point(x=80, y=16), Point(x=10, y=16)]),
+        ])
+    ])
+    from veriread.dataset import OCRSample
+    from veriread.difficulty import score_image_complexity
+    b_s = OCRSample("A1__md", "A1", img_p, b_ann, {"id": "md", "code": "A1", "width": 800, "height": 600}, score_image_complexity(b_ann, code="A1"))
+    sp_md = gen.generate(b_s, task_complexity=0.5, rng=random.Random(0), forced_task_type="full_ocr", forced_format="markdown")
+    assert eng.score(sp_md, sp_md.target_text or "").total >= 0.999
+
+    # 6. High-res scanline mask_iou does not collapse on thin single-line quantization
+    thin_ann = OCRAnnotation(objects=[
+        Text(lines=[TextLine(text="Thin line", polygon=[Point(x=15.109, y=36.966), Point(x=88.18, y=36.966), Point(x=88.18, y=38.71), Point(x=15.109, y=38.71)])])
+    ])
+    thin_s = OCRSample("A24__thin", "A24", img_p, thin_ann, {"id": "thin", "code": "A24", "width": 800, "height": 600}, score_image_complexity(thin_ann, code="A24"))
+    sp_thin = gen.generate(thin_s, task_complexity=0.5, rng=random.Random(0), forced_task_type="spot_text")
+    rb_thin = eng.score(sp_thin, sp_thin.target_text or "")
+    assert rb_thin.details["mask_iou"] >= 0.99 and rb_thin.total >= 0.99
+
+    # 7. NaN / Inf tool coordinates and angles are rejected with ok=False
+    ex = VisualToolExecutor(img_p)
+    assert not ex.execute(ToolCall("crop_zoom", {"x0": float("nan"), "y0": 0, "x1": 100, "y1": 100}), encode_data_url=False).ok
+    assert not ex.execute(ToolCall("draw_ruler", {"orientation": "horizontal", "pos": float("inf")}), encode_data_url=False).ok
+    assert not ex.execute(ToolCall("rotate_view", {"angle_deg": float("nan")}), encode_data_url=False).ok
+
+    # 8. Group-safe exclusion drops sibling pages sharing group_id with excluded test sample_id
+    mirror = tmp_path / "mirror"
+    (mirror / "data" / "A1").mkdir(parents=True)
+    Image.new("RGB", (400, 400), (255, 255, 255)).save(mirror / "data" / "A1" / "p1.png")
+    Image.new("RGB", (400, 400), (255, 255, 255)).save(mirror / "data" / "A1" / "p2.png")
+    Image.new("RGB", (400, 400), (255, 255, 255)).save(mirror / "data" / "A1" / "other.png")
+    simple_gt = {"objects": [{"lines": [{"text": "Hello", "polygon": [{"x": 10, "y": 10}, {"x": 50, "y": 10}, {"x": 50, "y": 20}, {"x": 10, "y": 20}]}]}]}
+    (mirror / "data" / "A1" / "metadata.jsonl").write_text("\n".join([
+        json.dumps({"id": "doc1_p1", "file_name": "p1.png", "group_id": "doc1", "gt": simple_gt}),
+        json.dumps({"id": "doc1_p2", "file_name": "p2.png", "group_id": "doc1", "gt": simple_gt}),
+        json.dumps({"id": "doc2_p1", "file_name": "other.png", "group_id": "doc2", "gt": simple_gt}),
+    ]) + "\n", encoding="utf-8")
+    loaded = OCRDataset.from_hf_local_mirror(mirror, exclude_sample_ids={"A1__doc1_p1"})
+    assert [s.sample_id for s in loaded.samples] == ["A1__doc2_p1"]
+
+    # 9. Dense 150-line page scores in < 1.0s
+    dense_objs = [
+        Text(lines=[TextLine(text=f"Row {i:03d}: sample financial ledger entry number {i * 19}", polygon=[Point(x=5, y=0.5 + 0.6 * i), Point(x=90, y=0.5 + 0.6 * i), Point(x=90, y=1.0 + 0.6 * i), Point(x=5, y=1.0 + 0.6 * i)])])
+        for i in range(150)
+    ]
+    dense_ann = OCRAnnotation(objects=dense_objs)
+    dense_s = OCRSample("A16__dense", "A16", img_p, dense_ann, {"id": "dense", "code": "A16", "width": 1200, "height": 1600}, score_image_complexity(dense_ann, code="A16"))
+    sp_dense = gen.generate(dense_s, task_complexity=0.80, rng=random.Random(0), forced_task_type="grounded_ocr", forced_format="json_canonical")
+    t0 = time.time()
+    rb_dense = eng.score(sp_dense, sp_dense.target_text or "")
+    assert (time.time() - t0) < 1.0 and rb_dense.total >= 0.999
+
+
+
 

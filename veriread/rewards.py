@@ -59,9 +59,22 @@ def _text_sim(a: str, b: str) -> float:
         return 1.0
     if not na or not nb:
         return 0.0
-    compact_sim = SequenceMatcher(None, na, nb, autojunk=False).ratio()
     sa, sb = _norm_str(a), _norm_str(b)
-    exact_sim = SequenceMatcher(None, sa, sb, autojunk=False).ratio()
+    if na == nb:
+        if sa == sb:
+            return 1.0
+        exact_sim = (
+            SequenceMatcher(None, sa.split(" "), sb.split(" "), autojunk=False).ratio()
+            if max(len(sa), len(sb)) > 4000
+            else SequenceMatcher(None, sa, sb, autojunk=False).ratio()
+        )
+        return 0.85 + 0.15 * exact_sim
+    compact_sim = SequenceMatcher(None, na, nb, autojunk=False).ratio()
+    exact_sim = (
+        SequenceMatcher(None, sa.split(" "), sb.split(" "), autojunk=False).ratio()
+        if max(len(sa), len(sb)) > 4000
+        else SequenceMatcher(None, sa, sb, autojunk=False).ratio()
+    )
     return 0.85 * compact_sim + 0.15 * exact_sim
 
 
@@ -82,28 +95,63 @@ def _hex_color_sim(c1: str, c2: str) -> float:
 def _raster_mask_iou(
     gt_polys: list[list[Point]],
     pr_polys: list[list[Point]],
-    grid: int = 100,
+    grid: int = 500,
 ) -> float:
-    ga = bytearray(grid * grid)
-    gb = bytearray(grid * grid)
-    for poly in gt_polys:
-        bb = polygon_to_bbox(poly)
-        if not bb:
+    """Fast high-resolution (0.2%) scanline-interval mask IoU over bounding boxes."""
+    if not gt_polys and not pr_polys:
+        return 1.0
+    if not gt_polys or not pr_polys:
+        return 0.0
+
+    def _collect_rows(polys: list[list[Point]]) -> dict[int, list[tuple[int, int]]]:
+        rows: dict[int, list[tuple[int, int]]] = {}
+        scale = grid / 100.0
+        for poly in polys:
+            bb = polygon_to_bbox(poly)
+            if not bb:
+                continue
+            x0 = max(0, min(grid, int(round(bb[0] * scale))))
+            x1 = max(x0 + 1, min(grid, int(round(bb[2] * scale))))
+            y0 = max(0, min(grid, int(round(bb[1] * scale))))
+            y1 = max(y0 + 1, min(grid, int(round(bb[3] * scale))))
+            for y in range(y0, y1):
+                rows.setdefault(y, []).append((x0, x1))
+        merged: dict[int, list[tuple[int, int]]] = {}
+        for y, segs in rows.items():
+            segs.sort()
+            cur_s, cur_e = segs[0]
+            out: list[tuple[int, int]] = []
+            for s, e in segs[1:]:
+                if s <= cur_e:
+                    if e > cur_e:
+                        cur_e = e
+                else:
+                    out.append((cur_s, cur_e))
+                    cur_s, cur_e = s, e
+            out.append((cur_s, cur_e))
+            merged[y] = out
+        return merged
+
+    ga = _collect_rows(gt_polys)
+    gb = _collect_rows(pr_polys)
+    area_a = sum(e - s for segs in ga.values() for s, e in segs)
+    area_b = sum(e - s for segs in gb.values() for s, e in segs)
+    inter = 0
+    for y, segs_a in ga.items():
+        segs_b = gb.get(y)
+        if not segs_b:
             continue
-        for y in range(max(0, int(bb[1])), min(grid, int(bb[3] + 0.999))):
-            row = y * grid
-            for x in range(max(0, int(bb[0])), min(grid, int(bb[2] + 0.999))):
-                ga[row + x] = 1
-    for poly in pr_polys:
-        bb = polygon_to_bbox(poly)
-        if not bb:
-            continue
-        for y in range(max(0, int(bb[1])), min(grid, int(bb[3] + 0.999))):
-            row = y * grid
-            for x in range(max(0, int(bb[0])), min(grid, int(bb[2] + 0.999))):
-                gb[row + x] = 1
-    inter = sum(1 for a, b in zip(ga, gb) if a and b)
-    union = sum(1 for a, b in zip(ga, gb) if a or b)
+        i = j = 0
+        while i < len(segs_a) and j < len(segs_b):
+            s = max(segs_a[i][0], segs_b[j][0])
+            e = min(segs_a[i][1], segs_b[j][1])
+            if e > s:
+                inter += e - s
+            if segs_a[i][1] < segs_b[j][1]:
+                i += 1
+            else:
+                j += 1
+    union = area_a + area_b - inter
     return 1.0 if union == 0 else inter / union
 
 
@@ -111,26 +159,170 @@ def _boxes_intersect(a: tuple[float, float, float, float], b: tuple[float, float
     return min(a[2], b[2]) > max(a[0], b[0]) and min(a[3], b[3]) > max(a[1], b[1])
 
 
+def _char_hist(s: str) -> dict[str, int]:
+    h: dict[str, int] = {}
+    for ch in s:
+        h[ch] = h.get(ch, 0) + 1
+    return h
+
+
+def _multiset_upper_bound(h1: dict[str, int], l1: int, h2: dict[str, int], l2: int) -> float:
+    """Exact mathematical upper bound on SequenceMatcher.ratio() via character multiset overlap."""
+    tot = l1 + l2
+    if tot == 0:
+        return 1.0
+    if len(h1) > len(h2):
+        h1, h2 = h2, h1
+    ov = 0
+    for ch, c1 in h1.items():
+        c2 = h2.get(ch)
+        if c2:
+            ov += c1 if c1 < c2 else c2
+    return (2.0 * ov) / tot
+
+
+def _text_sim_pre(
+    na: str, sa: str, ha: dict[str, int],
+    nb: str, sb: str, hb: dict[str, int],
+    min_thresh: float = 0.0,
+) -> float:
+    la, lb = len(na), len(nb)
+    if la == 0 and lb == 0:
+        return 1.0
+    if la == 0 or lb == 0:
+        return 0.0
+    if na == nb:
+        if sa == sb:
+            return 1.0
+        exact_sim = SequenceMatcher(None, sa, sb, autojunk=False).ratio()
+        return 0.85 + 0.15 * exact_sim
+    if min_thresh > 0.0:
+        # Length upper bound: exact_sim <= 1.0, so total <= 0.85 * ub + 0.15
+        len_ub = (2.0 * (la if la < lb else lb)) / (la + lb)
+        if 0.85 * len_ub + 0.15 < min_thresh:
+            return 0.0
+        ms_ub = _multiset_upper_bound(ha, la, hb, lb)
+        if 0.85 * ms_ub + 0.15 < min_thresh:
+            return 0.0
+    compact_sim = SequenceMatcher(None, na, nb, autojunk=False).ratio()
+    if min_thresh > 0.0 and 0.85 * compact_sim + 0.15 < min_thresh:
+        return 0.85 * compact_sim
+    exact_sim = SequenceMatcher(None, sa, sb, autojunk=False).ratio()
+    return 0.85 * compact_sim + 0.15 * exact_sim
+
+
+def _bigram_set(s: str) -> set[str]:
+    if len(s) < 2:
+        return set()
+    return {s[i : i + 2] for i in range(len(s) - 1)}
+
+
 def _greedy_match_lines(
     gt_lines: list[tuple[int, Text, TextLine]],
     pr_lines: list[tuple[int, Text, TextLine]],
     use_bbox_only: bool = False,
 ) -> list[tuple[int, int, float, float]]:
+    gt_pre = []
+    for _, _, gl in gt_lines:
+        na = _norm_compact(gl.text)
+        gt_pre.append((
+            na,
+            _norm_str(gl.text),
+            _char_hist(na),
+            _bigram_set(na),
+            polygon_to_bbox(gl.polygon) if gl.polygon else None,
+            gl.polygon,
+        ))
+    pr_pre = []
+    for _, _, pl in pr_lines:
+        na = _norm_compact(pl.text)
+        pr_pre.append((
+            na,
+            _norm_str(pl.text),
+            _char_hist(na),
+            _bigram_set(na),
+            polygon_to_bbox(pl.polygon) if pl.polygon else None,
+            pl.polygon,
+        ))
+
+    used_g: set[int] = set()
+    used_p: set[int] = set()
+    matches: list[tuple[int, int, float, float]] = []
+
+    # Pass 1 (fast): match high-confidence exact-text OR spatial-overlap (biou >= 0.50) pairs first
+    # so dense 300-line pages with minor OCR typos don't spend O(N^2) fuzzy calls on matched lines.
+    p_by_na: dict[str, list[int]] = {}
+    for pi, (pna, *_) in enumerate(pr_pre):
+        if pna:
+            p_by_na.setdefault(pna, []).append(pi)
+
+    fast_cands: list[tuple[float, int, int, float, float]] = []
+    seen_fast: set[tuple[int, int]] = set()
+    for gi, (gna, gsa, gha, gbg, gbb, gpoly) in enumerate(gt_pre):
+        if gpoly and gbb:
+            gx0, gy0, gx1, gy1 = gbb
+            for pi, (pna, psa, pha, pbg, pbb, ppoly) in enumerate(pr_pre):
+                if not pbb or pbb[2] <= gx0 or pbb[0] >= gx1 or pbb[3] <= gy0 or pbb[1] >= gy1:
+                    continue
+                biou = bbox_iou(gbb, pbb)
+                if biou >= 0.50:
+                    iou = biou if use_bbox_only else polygon_iou(gpoly, ppoly)
+                    if iou >= 0.50:
+                        ts = 1.0 if gsa == psa else _text_sim_pre(gna, gsa, gha, pna, psa, pha)
+                        if ts >= 0.50:
+                            fast_cands.append((0.65 * iou + 0.35 * ts, gi, pi, iou, ts))
+                            seen_fast.add((gi, pi))
+        else:
+            for pi in p_by_na.get(gna, ()):
+                pna, psa, pha, pbg, pbb, ppoly = pr_pre[pi]
+                ts = 1.0 if gsa == psa else _text_sim_pre(gna, gsa, gha, pna, psa, pha)
+                fast_cands.append((ts, gi, pi, 0.0, ts))
+                seen_fast.add((gi, pi))
+    fast_cands.sort(key=lambda x: -x[0])
+    for _, gi, pi, iou, ts in fast_cands:
+        if gi in used_g or pi in used_p:
+            continue
+        used_g.add(gi)
+        used_p.add(pi)
+        matches.append((gi, pi, iou, ts))
+
+    rem_g = [gi for gi in range(len(gt_pre)) if gi not in used_g]
+    rem_p = [pi for pi in range(len(pr_pre)) if pi not in used_p]
+    if not rem_g or not rem_p:
+        return matches
+
+    # Pass 2: full fuzzy + spatial matching on remaining unmatched lines
     candidates: list[tuple[float, int, int, float, float]] = []
-    for gi, (_, _, gl) in enumerate(gt_lines):
-        for pi, (_, _, pl) in enumerate(pr_lines):
-            ts = _text_sim(gl.text, pl.text)
-            if gl.polygon and pl.polygon:
-                iou = bbox_iou(polygon_to_bbox(gl.polygon), polygon_to_bbox(pl.polygon)) if use_bbox_only else polygon_iou(gl.polygon, pl.polygon)
-                score = 0.65 * iou + 0.35 * ts
-                if iou >= 0.10 or ts >= 0.60:
-                    candidates.append((score, gi, pi, iou, ts))
+    for gi in rem_g:
+        gna, gsa, gha, gbg, gbb, gpoly = gt_pre[gi]
+        for pi in rem_p:
+            pna, psa, pha, pbg, pbb, ppoly = pr_pre[pi]
+            if gpoly and ppoly:
+                biou = bbox_iou(gbb, pbb)
+                if biou >= 0.10:
+                    iou = biou if use_bbox_only else polygon_iou(gpoly, ppoly)
+                    ts = _text_sim_pre(gna, gsa, gha, pna, psa, pha, min_thresh=0.0)
+                    if iou >= 0.10 or ts >= 0.60:
+                        candidates.append((0.65 * iou + 0.35 * ts, gi, pi, iou, ts))
+                else:
+                    if gna != pna and len(gna) >= 8 and len(pna) >= 8:
+                        bg_tot = len(gbg) + len(pbg)
+                        if bg_tot > 0 and (2.0 * len(gbg & pbg)) / bg_tot < 0.25:
+                            continue
+                    ts = _text_sim_pre(gna, gsa, gha, pna, psa, pha, min_thresh=0.60)
+                    if ts >= 0.60:
+                        iou = biou if use_bbox_only else (polygon_iou(gpoly, ppoly) if biou > 0.0 else 0.0)
+                        candidates.append((0.65 * iou + 0.35 * ts, gi, pi, iou, ts))
             else:
+                if gna != pna and len(gna) >= 10 and len(pna) >= 10:
+                    bg_tot = len(gbg) + len(pbg)
+                    if bg_tot > 0 and (2.0 * len(gbg & pbg)) / bg_tot < 0.12:
+                        continue
+                ts = _text_sim_pre(gna, gsa, gha, pna, psa, pha, min_thresh=0.35)
                 if ts >= 0.35:
                     candidates.append((ts, gi, pi, 0.0, ts))
+
     candidates.sort(key=lambda x: -x[0])
-    used_g, used_p = set(), set()
-    matches: list[tuple[int, int, float, float]] = []
     for _, gi, pi, iou, ts in candidates:
         if gi in used_g or pi in used_p:
             continue

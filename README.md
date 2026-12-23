@@ -2,14 +2,14 @@
 
 **VeriRead** is a verifiable multi-turn and single-turn Reinforcement Learning (RL) environment for **OCR, polygon-level visual grounding, structured document parsing, and visual question answering (VQA)**.
 
-Built for training and evaluating multimodal vision-language models (VLMs) with **Tinker**, **TRL**, or custom agent loops, VeriRead pairs deterministic programmatic verifiers with interactive visual inspection tools (`crop_zoom`, `rotate_view`, `flip_view`, `enhance_view`, `draw_ruler`, `grid_overlay`, `mask_region`) and a curated **20,614-image** companion dataset ([`visheratin/veriread`](https://huggingface.co/datasets/visheratin/veriread)) spanning **61 real-world OCR & document categories**.
+Built for training and evaluating multimodal vision-language models (VLMs) with **Tinker**, **TRL**, or custom agent loops, VeriRead pairs deterministic programmatic verifiers with 9 interactive visual inspection tools (`crop_zoom`, `rotate_view`, `flip_view`, `enhance_view`, `grid_overlay`, `highlight_box`, `draw_ruler`, `mask_region`, `reset_view`) and a curated **19,175-image** companion dataset ([`visheratin/veriread`](https://huggingface.co/datasets/visheratin/veriread)) spanning **61 real-world OCR & document categories**.
 
 ---
 
 ## Key Features
 
-- **100% Verifiable Rewards (No LLM-as-a-Judge):** Deterministic scoring across text fidelity (character/word normalized edit distance), polygon/bbox IoU grounding, numeric/symbolic/table VQA, strict JSON-schema conformance, reading-order grouping, and fine-grained attributes (script, language, text type, color, legibility).
-- **Interactive Visual Inspection Tools:** Multi-turn episodes allow the model to zoom into tiny text, un-rotate or un-mirror orientation traps, boost contrast on faded scans, overlay coordinate grids/rulers, or mask distractors — with grounded tool-use credit gated on answer quality.
+- **100% Verifiable Rewards (No LLM-as-a-Judge):** Deterministic scoring across text fidelity (character edit similarity with `autojunk=False`), polygon/bbox IoU grounding, numeric/symbolic/table VQA, strict JSON-schema conformance, reading-order grouping, and fine-grained attributes (script, language, text type, color, legibility).
+- **Interactive Visual Inspection Tools:** Multi-turn episodes allow the model to crop & zoom at full native resolution, un-rotate or un-mirror orientation traps, boost contrast on faded scans, overlay coordinate grids/rulers, or highlight/mask regions — with grounded tool-use credit gated on answer quality.
 - **Mixed Multi-Turn & Single-Turn Training:** Supports mixing multi-turn tool-assisted episodes (`enable_tools=True`, `max_turns=5`) with direct single-turn no-tool episodes (`single_turn_prob=0.30`, emphasizing Markdown/plain-text transcription and direct VQA) for stronger generalization to both agentic and single-pass OCR benchmarks.
 - **Two-Knob Category-Stratified Curriculum:** Smoothly schedules both `image_complexity` and `task_complexity` while sampling uniformly across all 61 visual categories to prevent majority-category skew.
 - **GRPO / CISPO RL Hygiene:** Includes convex reward sharpening with high-accuracy threshold bonuses (`shape_training_reward`), near-constant dead-group suppression (`min_group_reward_std`), repetition-loop detection, and unshaped `[0, 1]` evaluation metrics.
@@ -23,9 +23,9 @@ The official release dataset lives on Hugging Face at **[`visheratin/veriread`](
 
 | Split | Images | Categories | Description |
 |---|---:|---:|---|
-| `train` | **20,309** | 61 / 61 | Gold-quality, EXIF-clean, deduplicated training images |
+| `train` | **18,870** | 61 / 61 | Gold-quality, EXIF-baked upright, document-group-isolated training images |
 | `test` | **305** | 61 / 61 | Manually audited & visually verified benchmark (exact **5 images per category**) |
-| **Total** | **20,614** | **61** | Zero overlap between `train` and `test`; includes `eval_manifest_305.jsonl` |
+| **Total** | **19,175** | **61** | Zero `sample_id` or document `group_id` overlap between `train` and `test`; includes portable `eval_manifest_305.jsonl` |
 
 ---
 
@@ -75,8 +75,8 @@ See [examples/train_tinker_rl.py](examples/train_tinker_rl.py) and [examples/mod
 from veriread.adapters.tinker_adapter import OCRRLDatasetBuilder
 
 builder = OCRRLDatasetBuilder(
-    dataset_root="/data/veriread",
-    eval_manifest_path="/data/eval_manifest_305.jsonl",
+    dataset_root="visheratin/veriread",
+    eval_manifest_path="/path/to/eval_manifest_305.jsonl",  # optional; image paths auto-resolve by sample_id
     model_name="thinkingmachines/Inkling-2-Mini:peft:65536:free",
     batch_size=16,
     group_size=8,
@@ -91,40 +91,42 @@ builder = OCRRLDatasetBuilder(
 
 ---
 
-## Visual Inspection Tools
+## Visual Inspection Tools (9 Tools)
 
 All spatial coordinates use a normalized `[0, 1000]` image frame:
 
 | Tool | Purpose |
 |---|---|
-| `crop_zoom(x0, y0, x1, y1, scale)` | Crop and upscale dense, tiny, or distant text regions |
-| `rotate_view(angle_deg)` | Rotate the image (`90`, `180`, `270`, or arbitrary angle) to fix orientation traps |
-| `flip_view(direction)` | Un-mirror horizontally or vertically flipped text |
-| `enhance_view(mode)` | Boost contrast, sharpen, binarize, or invert low-contrast / faded text |
-| `draw_ruler(axis, position)` | Draw calibrated reference lines to verify alignment & coordinates |
-| `grid_overlay(rows, cols)` | Overlay a labeled coordinate grid for precise polygon/bbox grounding |
-| `mask_region(x0, y0, x1, y1)` | Mask distracting regions or clutter |
+| `crop_zoom(x0, y0, x1, y1, scale=2.0)` | Crop from the full-resolution image and upscale uniformly (preserving aspect ratio) |
+| `rotate_view(angle_deg)` | Rotate the image clockwise (`90`, `180`, `270`, or arbitrary angle) to fix orientation traps |
+| `flip_view(direction)` | Un-mirror `"horizontal"` or `"vertical"` flipped text |
+| `enhance_view(x0?, y0?, x1?, y1?, contrast=1.6, sharpness=1.8, invert=false)` | Boost contrast/sharpness or invert faded/low-contrast text (full view or crop) |
+| `grid_overlay(step=100)` | Overlay a labeled `[0, 1000]` coordinate grid for precise polygon/bbox grounding |
+| `highlight_box(x0, y0, x1, y1, color="red", label?, reset=false)` | Draw a translucent bounding box on the visual scratchpad |
+| `draw_ruler(orientation="horizontal", pos=500, color="cyan", reset=false)` | Draw a calibrated alignment ruler at `pos` on `[0, 1000]` |
+| `mask_region(x0, y0, x1, y1, mode="dim", reset=false)` | Dim, blur, or mask distracting regions on the scratchpad |
+| `reset_view()` | Reset the view and visual scratchpad back to the original image |
 
 ---
 
 ## Task Taxonomy (20 Verifiable Task Types)
 
-- **Full & Structured OCR:** `full_ocr` (`plain_text`, `markdown`, `xml_tagged`, `json_lines`, `json_blocks`, `json_dynamic`), `grounded_ocr` (canonical polygon/bbox + attributes), `strict_schema_ocr` (dynamically sampled JSON Schema conformance), `unit_test_ocr` (targeted substring/regex/count assertions).
-- **Targeted & Filtered OCR:** `region_ocr` (crop-box transcription), `filtered_ocr` (filter by script/language/type), `spot_text` (locate specific text with coordinates), `ocr_verify_correct` (audit and fix a corrupted draft transcript).
-- **Visual Robustness:** `orientation_trap` (synthetic 90°/180°/270° rotation or horizontal mirror requiring visual rectification), `neg_no_text` (abstain cleanly on blank/no-text scenes).
-- **Document & Grounded VQA:** `vqa_grounded` (answer + supporting bounding box), `vqa_numeric_reasoning` (sum/diff/min/max/count over extracted numbers), `table_cell_relation` (row/column/adjacent cell lookups), `vqa_rule_logic` (time/limit/prohibition rules), `vqa_spatial`, `vqa_reading_order`, `vqa_attribute`, `vqa_count`, `vqa_presence`, `vqa_unanswerable`.
+- **Full & Structured OCR:** `full_ocr` (`plain_text`, `markdown`, `xml_tagged`, `json_lines`, `json_blocks`, `json_dynamic`), `grounded_ocr` (canonical polygon/bbox + attributes), `strict_schema_ocr` (dynamically sampled JSON Schema conformance), `unit_test_ocr` (targeted presence/absence/reading-order assertions).
+- **Targeted & Filtered OCR:** `region_ocr` (crop-box transcription), `filtered_ocr` (filter by script/language/type), `spot_text` (locate all occurrences of specific text with coordinates), `ocr_verify_correct` (audit and fix a corrupted draft transcript).
+- **Visual Robustness:** `orientation_trap` (upright control, 90°/180°/270° rotation, or horizontal mirror requiring visual rectification), `neg_no_text` (abstain cleanly on blank/no-text scenes).
+- **Document & Grounded VQA:** `vqa_grounded` (answer + supporting `[0, 1000]` bounding box), `vqa_numeric_reasoning` (sum/diff/min/max/count over extracted numbers), `table_cell_relation` (row/column/adjacent cell lookups), `vqa_rule_logic` (time/limit/prohibition rules), `vqa_spatial`, `vqa_reading_order`, `vqa_attribute`, `vqa_count`, `vqa_presence`, `vqa_unanswerable`.
 
 ---
 
 ## Reward Design
 
 Each episode returns a decomposed `RewardBreakdown`:
-- `text_reward`: Normalized character/line edit similarity (reading-order & Hungarian-matched).
-- `geometry_reward`: Hungarian-matched polygon/bbox IoU.
-- `vqa_reward`: Exact/numeric/set/grounded VQA verifier (smooth `0.50*ans + 0.35*geom + 0.15*sqrt(ans*geom)` for `vqa_grounded`).
-- `format_reward`: Strict parser & JSON-Schema validator check.
+- `text_reward`: Normalized character edit similarity (`SequenceMatcher(..., autojunk=False)`, blending `85%` compact + `15%` cased/spaced fidelity across full-page and greedy line matches).
+- `geometry_reward`: Two-pass greedy-matched polygon/bbox IoU + high-resolution scanline mask IoU.
+- `vqa_reward`: Exact/numeric/set/grounded VQA verifier (smooth `0.50*ans + 0.35*geom + 0.15*sqrt(ans*geom)` for `vqa_grounded`; relative error reduction for `ocr_verify_correct`).
+- `format_reward`: Strict parser & JSON-Schema validator check (with `0.70` partial credit for minor numeric-bound overflows only).
 - `grouping_reward` & `attribute_reward`: Block-level grouping and metadata fidelity.
-- `tool_bonus`: Small grounded credit for crops hitting target boxes or fixing orientation (gated on final answer quality ≥ 0.60), with penalties for duplicate/empty/excess calls.
+- `tool_bonus`: Small grounded credit for fixing orientation traps or focused (`<=40%` area) crops on targeted evidence/region tasks (gated on final answer quality >= `0.70`, zero bonus on arbitrary full-page crops), with penalties for duplicate/empty/excess calls.
 - **Training Shaping (train-only):** `shape_training_reward` applies convex sharpening (`0.5*r + 0.5*r^2 + 0.25*(r>=0.85) + 0.25*(r>=0.95)`) scaled by `2.0`, while `min_group_reward_std` flattens dead near-constant groups for GRPO/CISPO. Eval always uses raw `[0, 1]` rewards.
 
 ---
@@ -135,18 +137,18 @@ Each episode returns a decomposed `RewardBreakdown`:
 veriread/
 ├── veriread/
 │   ├── schema.py                 # Canonical Pydantic OCRAnnotation schema
-│   ├── dataset.py                # HF Hub Parquet, local mirror, & JSONL loaders
+│   ├── dataset.py                # HF Hub Parquet, local mirror (group-safe), & JSONL loaders
 │   ├── difficulty.py             # Image complexity & metadata scoring
 │   ├── curriculum.py             # Two-knob category-stratified curriculum scheduler
 │   ├── tasks.py                  # Dynamic 20-task generator (multi-turn & single-turn)
-│   ├── formats.py                # 7 output formats & dynamic JSON Schema generator
+│   ├── formats.py                # 10 output formats & dynamic JSON Schema generator
 │   ├── prompts.py                # Diverse prompt templates
-│   ├── tools.py                  # 7 deterministic PIL visual inspection tools
+│   ├── tools.py                  # 9 deterministic PIL visual inspection tools
 │   ├── transforms.py             # Geometric transforms for orientation traps
 │   ├── verifiers.py              # Numeric, table, rule, unit-test, & corruption verifiers
 │   ├── rewards.py                # Verifiable RewardEngine & grounded tool bonus
 │   ├── json_schema_validator.py  # Strict JSON Schema conformance checker
-│   ├── rl_hygiene.py             # Group-aware splitting & frozen eval manifests
+│   ├── rl_hygiene.py             # Repetition-loop detection & turn loss masking
 │   ├── env.py                    # Framework-agnostic MultiTurnOCREnv
 │   └── adapters/
 │       ├── tinker_adapter.py     # Tinker Cookbook MessageEnv, RLDataset & Builder
@@ -157,7 +159,8 @@ veriread/
 │   ├── modal_train_tinker.py     # Modal CPU + Tinker GPU RL training script
 │   └── eval_frontier_models.py   # Frontier VLM evaluation harness
 └── tests/
-    └── test_env.py               # 18 unit tests covering env, tools, rewards, & adapters
+    ├── test_env.py               # Unit & invariant test suite
+    └── test_review_findings.py   # 19 regression tests from external code review
 ```
 
 ---

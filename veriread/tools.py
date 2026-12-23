@@ -325,6 +325,9 @@ class VisualToolExecutor:
     def _norm_box_to_px_and_norm100(
         self, x0: float, y0: float, x1: float, y1: float, im: Image.Image | None = None
     ) -> tuple[tuple[int, int, int, int], tuple[float, float, float, float]]:
+        import math
+        if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
+            raise ValueError(f"Non-finite box coordinates: {(x0, y0, x1, y1)}")
         target = im or self._orig
         W, H = target.size
         # Tool schemas always define normalized coordinates on the [0, 1000] grid
@@ -403,7 +406,10 @@ class VisualToolExecutor:
                 )
 
             if name == "rotate_view":
+                import math
                 angle = float(args.get("angle_deg", 90.0))
+                if not math.isfinite(angle):
+                    raise ValueError(f"Non-finite angle_deg: {angle}")
                 rot = self._current.rotate(-angle, expand=True, resample=Image.BICUBIC)
                 self._current = rot
                 rec = self._record(name, args, True, turn)
@@ -506,9 +512,13 @@ class VisualToolExecutor:
                 )
 
             if name == "draw_ruler":
+                import math
                 canvas = self._get_canvas(reset=bool(args.get("reset", False)))
                 orient = str(args.get("orientation", "horizontal")).strip().lower()
-                pos = max(0.0, min(1000.0, float(args.get("pos", 500.0))))
+                raw_pos = float(args.get("pos", 500.0))
+                if not math.isfinite(raw_pos):
+                    raise ValueError(f"Non-finite pos: {raw_pos}")
+                pos = max(0.0, min(1000.0, raw_pos))
                 scale = 100.0 if pos <= 100.0 and args.get("scale") == 100 else 1000.0
                 rgb = self._color_rgb(args.get("color"), default="cyan")
                 W, H = canvas.size

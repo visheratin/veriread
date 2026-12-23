@@ -54,8 +54,10 @@ from .transforms import (
     transform_image_size,
 )
 from .verifiers import (
+    _PROHIBITION_PATTERNS,
     _fmt_num,
     _fmt_time_24,
+    build_balanced_abstention_qa,
     build_unanswerable_question,
     build_unit_tests,
     corrupt_transcript,
@@ -831,13 +833,17 @@ class TaskGenerator:
             ans = "yes" if ask_ok else "no"
             prompt = pick_prompt(RULE_LIMIT_PROMPTS, rng, query_val=q_val_str, unit=rule["unit"])
         else:
-            ans = "no"
-            prompt = pick_prompt(
-                RULE_PROHIBITION_PROMPTS,
-                rng,
-                action=rule["action"],
-                verb_phrase=rule["verb_phrase"],
-            )
+            # Balance yes/no (~50/50) on identical prohibition templates by asking about an
+            # absent prohibition half the time so a blind "yes" or "no" policy only gets ~50%.
+            present_actions = {r["action"] for r in rules if r["kind"] == "prohibition"}
+            absent_actions = [act for _, act, _ in _PROHIBITION_PATTERNS if act not in present_actions]
+            if absent_actions and rng.random() < 0.5:
+                q_action = rng.choice(absent_actions)
+                ans = "no"
+            else:
+                q_action = rule["action"]
+                ans = "yes"
+            prompt = pick_prompt(RULE_PROHIBITION_PROMPTS, rng, action=q_action)
 
         meta: dict[str, Any] = {"rule_kind": rkind, "raw_rule": rule["raw"]}
         if rule.get("evidence_box"):
@@ -854,36 +860,11 @@ class TaskGenerator:
         )
 
     def _make_vqa_unanswerable(self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random) -> TaskSpec:
-        """Balanced abstention VQA: ~50% provably unanswerable, ~50% answerable on the exact same prompt template."""
-        lines = [ln.text.strip() for _, _, ln in sample.annotation.all_lines() if len(ln.text.strip()) >= 4]
-        make_answerable = bool(lines) and (rng.random() < 0.50)
+        """Balanced abstention VQA (~50% answerable, ~50% unanswerable) sharing identical question templates."""
+        question, is_answerable, ans_txt = build_balanced_abstention_qa(sample.annotation, rng)
         use_json = tc >= 0.45 and rng.random() < 0.5
 
-        if make_answerable:
-            # Build an unambiguous answerable question from the actual image text
-            import re
-            from collections import Counter
-
-            tok_counts: Counter[str] = Counter()
-            line_toks: list[tuple[str, list[str]]] = []
-            for ln_txt in lines:
-                toks = list(dict.fromkeys(w for w in re.findall(r"[^\s,.;:!?()\[\]\"']+", ln_txt) if len(w) >= 4))
-                line_toks.append((ln_txt, toks))
-                for w in toks:
-                    tok_counts[w.lower()] += 1
-            uniq_cands = [
-                (ln_txt, w)
-                for ln_txt, toks in line_toks
-                for w in toks
-                if tok_counts[w.lower()] == 1 and w != ln_txt
-            ]
-            if uniq_cands:
-                ans_txt, cue = rng.choice(uniq_cands)
-                question = f'What is the full text line containing "{cue}" in this image?'
-            else:
-                ans_txt = lines[0]
-                question = "What is the first readable line of text in this image?"
-
+        if is_answerable and ans_txt is not None:
             if use_json:
                 return TaskSpec(
                     task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -903,7 +884,6 @@ class TaskGenerator:
                 target_vqa={"kind": "text", "answer": ans_txt},
             )
 
-        question = build_unanswerable_question(sample.annotation, rng)
         if use_json:
             return TaskSpec(
                 task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -1028,28 +1008,36 @@ class TaskGenerator:
     def _make_orientation_trap(
         self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random, forced_fmt: OutputFormat | None
     ) -> TaskSpec:
-        """Rotated (90/180/270) or horizontally mirrored trap with exact transformed polygons."""
-        tr: ImageTransform = rng.choice(VALID_TRANSFORMS)
-        tr_ann = transform_annotation(sample.annotation, tr)
-        tr_size = transform_image_size(img_size, tr)
-
-        # Mode A: diagnose orientation + transcribe text as JSON
+        """Rotated (90/180/270), horizontally mirrored, or upright-control orientation trap with exact transformed polygons."""
+        # Mode A: diagnose orientation + transcribe text as JSON (all 5 classes incl. "normal")
         if forced_fmt is None and rng.random() < 0.55:
+            choice = rng.choice(["normal", *VALID_TRANSFORMS])
+            if choice == "normal":
+                tr_opt: ImageTransform | None = None
+                tr_ann = sample.annotation
+                tr_size = img_size
+            else:
+                tr_opt = choice  # type: ignore[assignment]
+                tr_ann = transform_annotation(sample.annotation, tr_opt)
+                tr_size = transform_image_size(img_size, tr_opt)
             clean_txt = render_target(tr_ann, "plain_text", tr_size)
             return TaskSpec(
                 task_id=tid, sample_id=sample.sample_id, code=sample.code,
                 image_path=str(sample.image_path), image_size=tr_size,
                 task_type="orientation_trap", output_format="vqa_json",
                 prompt=pick_prompt(ORIENTATION_TRAP_DIAGNOSE_PROMPTS, rng),
-                image_complexity=min(1.0, sample.complexity.score + 0.15), task_complexity=tc,
+                image_complexity=min(1.0, sample.complexity.score + (0.15 if tr_opt else 0.0)), task_complexity=tc,
                 target_annotation=tr_ann,
-                target_vqa={"kind": "orientation_diagnose", "orientation": tr, "text": clean_txt},
-                target_text=json.dumps({"orientation": tr, "text": clean_txt}, ensure_ascii=False),
-                image_transform=tr,
-                metadata={"image_transform": tr},
+                target_vqa={"kind": "orientation_diagnose", "orientation": choice, "text": clean_txt},
+                target_text=json.dumps({"orientation": choice, "text": clean_txt}, ensure_ascii=False),
+                image_transform=tr_opt,
+                metadata={"image_transform": tr_opt},
             )
 
         # Mode B: direct OCR (plain_text / json_blocks / json_canonical) on transformed image
+        tr: ImageTransform = rng.choice(VALID_TRANSFORMS)
+        tr_ann = transform_annotation(sample.annotation, tr)
+        tr_size = transform_image_size(img_size, tr)
         fmt: OutputFormat = forced_fmt or ("json_canonical" if tc >= 0.80 else "plain_text")
         prompt = f"{pick_prompt(ORIENTATION_TRAP_OCR_PROMPTS, rng)}\n{_format_instruction(fmt, tr_size, None)}"
         return TaskSpec(
@@ -1088,7 +1076,33 @@ class TaskGenerator:
         negative = (tc >= 0.65 and rng.random() < 0.20) or not lines
         use_poly = tc >= 0.65
         if negative:
-            target_str = rng.choice(_NEGATIVE_DECOYS)
+            # Generate dynamic in-domain negative by perturbing real page text (not fixed _NEGATIVE_DECOYS)
+            raw_texts = [t for t, _ in lines]
+            full_low = "\n".join(raw_texts).lower()
+            target_str = ""
+            if raw_texts:
+                for _ in range(12):
+                    base = rng.choice(raw_texts)
+                    chars = list(base)
+                    d_idxs = [i for i, c in enumerate(chars) if c.isdigit()]
+                    a_idxs = [i for i, c in enumerate(chars) if c.isascii() and c.isalpha()]
+                    if d_idxs:
+                        for i in rng.sample(d_idxs, k=min(len(d_idxs), rng.randint(1, 3))):
+                            chars[i] = str((int(chars[i]) + rng.randint(1, 8)) % 10)
+                    elif len(a_idxs) >= 3:
+                        for i in rng.sample(a_idxs, k=min(len(a_idxs), rng.randint(2, 4))):
+                            c = chars[i]
+                            pool = "bcdfghjklmnpqrstvwxz" if c.lower() not in "aeiou" else "aeiou"
+                            rep = rng.choice([x for x in pool if x != c.lower()] or ["x"])
+                            chars[i] = rep.upper() if c.isupper() else rep
+                    else:
+                        chars.append(str(rng.randint(10, 99)))
+                    cand = "".join(chars).strip()
+                    if cand and cand.lower() not in full_low and cand not in _NEGATIVE_DECOYS:
+                        target_str = cand
+                        break
+            if not target_str:
+                target_str = f"{rng.choice(_NEGATIVE_DECOYS)}-{rng.randint(100, 999)}"
             target_ann = OCRAnnotation(objects=[], no_text=True)
         else:
             target_str, _ = rng.choice(lines)

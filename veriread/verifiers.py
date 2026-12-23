@@ -337,6 +337,86 @@ def build_unanswerable_question(ann: OCRAnnotation, rng: random.Random) -> str:
     return "What is the author's home street address in this image?"
 
 
+def build_balanced_abstention_qa(ann: OCRAnnotation, rng: random.Random) -> tuple[str, bool, str | None]:
+    """
+    Build a (question, is_answerable, answer_or_none) pair using the EXACT SAME question templates
+    for both answerable and unanswerable cases, so a blind policy cannot tell them apart from wording.
+    """
+    lines = [ln.text.strip() for _, _, ln in ann.all_lines() if ln.text.strip()]
+    full_text = "\n".join(lines)
+    full_low = full_text.lower()
+
+    # 1. Check entity-type templates from _UNANSWERABLE_CHECKS that have a unique unambiguous match
+    answerable_entity: list[tuple[str, str]] = []
+    unanswerable_entity: list[str] = []
+    for kind, pat, qs in _UNANSWERABLE_CHECKS:
+        matches = list(pat.finditer(full_text))
+        if not matches:
+            unanswerable_entity.extend(qs)
+        elif kind != "isbn":
+            uniq_vals = list(dict.fromkeys(m.group(0).strip() for m in matches))
+            if len(uniq_vals) == 1:
+                answerable_entity.append((rng.choice(qs), uniq_vals[0]))
+
+    # 2. Also build matched-template token-line lookup pairs (same template for present vs absent token!)
+    from collections import Counter
+
+    tok_counts: Counter[str] = Counter()
+    line_toks: list[tuple[str, list[str]]] = []
+    for ln_txt in lines:
+        toks = list(dict.fromkeys(w for w in re.findall(r"[^\s,.;:!?()\[\]\"']+", ln_txt) if len(w) >= 4))
+        line_toks.append((ln_txt, toks))
+        for w in toks:
+            tok_counts[w.lower()] += 1
+    uniq_cands = [
+        (ln_txt, w)
+        for ln_txt, toks in line_toks
+        for w in toks
+        if tok_counts[w.lower()] == 1 and w != ln_txt
+    ]
+
+    want_answerable = bool(lines) and (rng.random() < 0.50)
+
+    if want_answerable:
+        # Prefer entity question if one exists (exact match with unanswerable templates!)
+        if answerable_entity and (not uniq_cands or rng.random() < 0.60):
+            q, ans = rng.choice(answerable_entity)
+            return q, True, ans
+        if uniq_cands:
+            ans_txt, cue = rng.choice(uniq_cands)
+            return f'What is the full text line containing "{cue}" in this image?', True, ans_txt
+        if answerable_entity:
+            q, ans = rng.choice(answerable_entity)
+            return q, True, ans
+
+    # Unanswerable branch: match the same template family as answerable so wording doesn't leak!
+    if uniq_cands and (not unanswerable_entity or rng.random() < 0.50):
+        # Perturb a real unique token so it looks in-domain yet is provably absent from full_text
+        for _ in range(12):
+            _, cue = rng.choice(uniq_cands)
+            chars = list(cue)
+            d_idxs = [i for i, c in enumerate(chars) if c.isdigit()]
+            a_idxs = [i for i, c in enumerate(chars) if c.isascii() and c.isalpha()]
+            if d_idxs:
+                for i in rng.sample(d_idxs, k=min(len(d_idxs), rng.randint(1, 2))):
+                    chars[i] = str((int(chars[i]) + rng.randint(1, 8)) % 10)
+            elif len(a_idxs) >= 2:
+                for i in rng.sample(a_idxs, k=min(len(a_idxs), rng.randint(2, 3))):
+                    c = chars[i]
+                    pool = "bcdfghjklmnpqrstvwxz" if c.lower() not in "aeiou" else "aeiou"
+                    rep = rng.choice([x for x in pool if x != c.lower()] or ["x"])
+                    chars[i] = rep.upper() if c.isupper() else rep
+            else:
+                chars.append(str(rng.randint(10, 99)))
+            fake_cue = "".join(chars)
+            if fake_cue and fake_cue.lower() not in full_low:
+                return f'What is the full text line containing "{fake_cue}" in this image?', False, None
+
+    if unanswerable_entity:
+        return rng.choice(unanswerable_entity), False, None
+    return build_unanswerable_question(ann, rng), False, None
+
+
 # ---- Table Cell-Relation Extractor ----
 
 def extract_table_grid(ann: OCRAnnotation) -> dict[str, Any] | None:

@@ -205,7 +205,7 @@ def render_target(
             if obj.type == "heading":
                 parts.append("\n".join(f"# {l}" for l in lns))
             elif obj.type == "list_item":
-                parts.append("\n".join(f"- {l}" if not l.startswith(("-", "*", "•")) else l for l in lns))
+                parts.append("\n".join(f"- {l}" if not l.startswith(("*", "•")) else l for l in lns))
             elif obj.type == "code":
                 parts.append(f"```\n{joined}\n```")
             elif obj.type == "formula":
@@ -499,7 +499,7 @@ def parse_prediction_to_annotation(
                     continue
                 if fmt == "markdown":
                     ln = re.sub(r"^#{1,6}\s+", "", ln).strip()
-                    ln = re.sub(r"^[-*•]\s+", "", ln).strip()
+                    ln = re.sub(r"^-\s+", "", ln).strip()
                     # Reverse render_target kv_pair: "**Key:** Val" or "**Key:**"
                     m_kv = re.match(r"^\*\*(.+?):\*\*\s*(.+)$", ln)
                     if m_kv:

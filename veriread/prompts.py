@@ -162,7 +162,7 @@ NUMERIC_COUNT_ABOVE_PROMPTS = [
 ]
 
 RULE_TIME_PROMPTS = [
-    'According to the hours/schedule shown in this image ("{rule_hint}"), does it apply at {query_time}? Answer ONLY "yes" or "no".',
+    'According to the hours/schedule shown in this image, does it apply at {query_time}? Answer ONLY "yes" or "no".',
     'Based on the posted times in this image, is {query_time} within the stated hours? Reply ONLY "yes" or "no".',
     'Check the schedule/time range in this image: would {query_time} fall inside the stated hours? Answer "yes" or "no".',
 ]
@@ -174,9 +174,9 @@ RULE_LIMIT_PROMPTS = [
 ]
 
 RULE_PROHIBITION_PROMPTS = [
-    'According to the sign/notice in this image, is {action} permitted here? Answer ONLY "yes" or "no".',
-    'Does the posted sign allow {action}? Reply ONLY "yes" or "no".',
-    'Based on the text in this image, are you allowed to {verb_phrase}? Answer strictly "yes" or "no".',
+    'Does the sign/notice in this image explicitly prohibit {action}? Answer ONLY "yes" or "no".',
+    'According to the posted text in this image, is {action} explicitly forbidden here? Reply ONLY "yes" or "no".',
+    'Does this image state a prohibition against {action}? Answer strictly "yes" or "no".',
 ]
 
 UNIT_TEST_OCR_PROMPTS = [
