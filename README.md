@@ -2,7 +2,7 @@
 
 **VeriRead** is a verifiable multi-turn and single-turn Reinforcement Learning (RL) environment for **OCR, polygon-level visual grounding, structured document parsing, and visual question answering (VQA)**.
 
-Built for training and evaluating multimodal vision-language models (VLMs) with **Tinker**, **TRL**, or custom agent loops, VeriRead pairs deterministic programmatic verifiers with 9 interactive visual inspection tools (`crop_zoom`, `rotate_view`, `flip_view`, `enhance_view`, `grid_overlay`, `highlight_box`, `draw_ruler`, `mask_region`, `reset_view`) and a curated **19,175-image** companion dataset ([`visheratin/veriread`](https://huggingface.co/datasets/visheratin/veriread)) spanning **61 real-world OCR & document categories**.
+Built for training and evaluating multimodal vision-language models (VLMs) with **Tinker**, **TRL**, or custom agent loops, VeriRead pairs deterministic programmatic verifiers with 9 interactive visual inspection tools (`crop_zoom`, `rotate_view`, `flip_view`, `enhance_view`, `grid_overlay`, `highlight_box`, `draw_ruler`, `mask_region`, `reset_view`) and a curated **20,257-image** companion dataset ([`visheratin/veriread`](https://huggingface.co/datasets/visheratin/veriread)) spanning **61 real-world OCR & document categories**.
 
 ---
 
@@ -23,9 +23,9 @@ The official release dataset lives on Hugging Face at **[`visheratin/veriread`](
 
 | Split | Images | Categories | Description |
 |---|---:|---:|---|
-| `train` | **18,870** | 61 / 61 | Gold-quality, EXIF-baked upright, document-group-isolated training images |
+| `train` | **19,952** | 61 / 61 | Gold-quality, EXIF-baked upright, document-group-isolated training images |
 | `test` | **305** | 61 / 61 | Manually audited & visually verified benchmark (exact **5 images per category**) |
-| **Total** | **19,175** | **61** | Zero `sample_id` or document `group_id` overlap between `train` and `test`; includes portable `eval_manifest_305.jsonl` |
+| **Total** | **20,257** | **61** | Zero `sample_id` or document `group_id` overlap between `train` and `test`; includes portable `eval_manifest_305.jsonl` |
 
 ---
 

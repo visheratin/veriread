@@ -34,6 +34,41 @@ def assign_group_split(group_id: str, split_hint: str | None = None, val_frac: f
     return "train"
 
 
+_COARSE_SOURCE_GROUP_PREFIXES = (
+    "evarest:",
+    "panoramax:",
+    "cord_v2:",
+    "tarlabasi_ll:",
+    "hf:",
+    "gnhk:",
+    "cadmv_samples:",
+    "github:",
+    "gh:",
+    "humynlabs:",
+    "pd12m:",
+    "unis_core:",
+    "flickr:",
+    "loc:",
+    "delpher:",
+    "openprices:",
+    "commons:",
+)
+_COARSE_SOURCE_GROUP_EXACT = frozenset({
+    "windyverse_hwlatex",
+    "humynlabs_hwmath",
+    "im2latex100k",
+    "wikiformula319k",
+    "gothenburg_pricetag",
+    "kahua_nameplate1",
+    "turkish_lp250",
+})
+
+
+def _is_coarse_source_group(gid: str) -> bool:
+    """True when group_id names a whole source dataset/photographer rather than one document or object."""
+    return gid in _COARSE_SOURCE_GROUP_EXACT or gid.startswith(_COARSE_SOURCE_GROUP_PREFIXES)
+
+
 class OCRDataset:
     """
     Loads (image, OCRAnnotation, metadata) records from either:
@@ -81,7 +116,8 @@ class OCRDataset:
         root = Path(repo_dir)
         data_root = root / "data"
         target_codes = codes or sorted(p.name for p in data_root.iterdir() if p.is_dir() and not p.name.startswith("C"))
-        excluded: set[str] = set(exclude_sample_ids or ())
+        test_excluded: set[str] = set(exclude_sample_ids or ())
+        excluded: set[str] = set(test_excluded)
         if quality_flags_path:
             qfp = Path(quality_flags_path)
             if qfp.exists():
@@ -92,10 +128,11 @@ class OCRDataset:
                         qr = json.loads(ql)
                         if qr.get("exclude_train"):
                             excluded.add(str(qr["sample_id"]))
-        # Group-safe exclusion: collect group_ids of any explicitly excluded sample_ids
-        # so sibling pages from the same document cannot leak into training.
+        # Group-safe test exclusion: collect document/object-level group_ids of excluded
+        # test sample_ids (skipping coarse whole-dataset/photographer source tags and
+        # per-sample quality flags so clean independent images are never dropped).
         excluded_groups: set[str] = set()
-        if excluded:
+        if test_excluded:
             for code in target_codes:
                 meta_p = data_root / code / "metadata.jsonl"
                 if not meta_p.exists():
@@ -106,9 +143,9 @@ class OCRDataset:
                             continue
                         r = json.loads(line)
                         sid = f"{code}__{r['id']}"
-                        if sid in excluded:
+                        if sid in test_excluded:
                             gid = r.get("group_id")
-                            if gid:
+                            if gid and not _is_coarse_source_group(str(gid)):
                                 excluded_groups.add(str(gid))
 
         samples: list[OCRSample] = []
