@@ -337,11 +337,72 @@ def build_unanswerable_question(ann: OCRAnnotation, rng: random.Random) -> str:
     return "What is the author's home street address in this image?"
 
 
-def build_balanced_abstention_qa(ann: OCRAnnotation, rng: random.Random) -> tuple[str, bool, str | None]:
+_CLEAN_FALLBACK_TOKENS: list[str] = [
+    "Account", "Address", "Amount", "Annual", "Approval", "Archive", "Balance", "Billing",
+    "Branch", "Building", "Calendar", "Catalog", "Center", "Chapter", "Client", "Company",
+    "Contact", "Contract", "Country", "Credit", "Customer", "Delivery", "Department", "Detail",
+    "Directory", "Discount", "District", "Document", "Edition", "Employee", "Entrance", "Exhibit",
+    "Expense", "Facility", "Feature", "Finance", "Gallery", "General", "Heading", "History",
+    "Hospital", "Index", "Industry", "Inquiry", "Inspection", "Institute", "Insurance", "Inventory",
+    "Invoice", "Journal", "Library", "License", "Location", "Manager", "Manual", "Market",
+    "Material", "Meeting", "Member", "Message", "Method", "Minutes", "Module", "Monitor",
+    "National", "Network", "Notice", "Number", "Office", "Order", "Package", "Partner",
+    "Passage", "Patient", "Payment", "Period", "Permit", "Policy", "Portal", "Position",
+    "Practice", "Process", "Product", "Profile", "Program", "Project", "Property", "Protocol",
+    "Public", "Quarter", "Receipt", "Record", "Region", "Register", "Release", "Report",
+    "Request", "Reserve", "Result", "Return", "Review", "Sample", "Schedule", "Section",
+    "Security", "Service", "Session", "Shipping", "Standard", "Station", "Status", "Storage",
+    "Student", "Subject", "Summary", "Support", "Surface", "System", "Target", "Terminal",
+    "Theater", "Ticket", "Timeline", "Transfer", "Transit", "Travel", "Update", "Utility",
+    "Vendor", "Version", "Visitor", "Voucher", "Warning", "Website", "Window", "Workshop",
+]
+
+
+def _match_word_case(word: str, template: str) -> str:
+    if template.isupper():
+        return word.upper()
+    if template.islower():
+        return word.lower()
+    if template[:1].isupper() and template[1:].islower():
+        return word.capitalize()
+    return word
+
+
+def _clean_fallback_token(cue: str, full_low: str, rng: random.Random) -> str | None:
+    """Produce a realistic, correctly-spelled absent token (digits perturbed or real dictionary word)."""
+    chars = list(cue)
+    d_idxs = [i for i, c in enumerate(chars) if c.isdigit()]
+    if d_idxs:
+        for _ in range(8):
+            c2 = list(chars)
+            for i in rng.sample(d_idxs, k=min(len(d_idxs), rng.randint(1, 2))):
+                c2[i] = str((int(c2[i]) + rng.randint(1, 8)) % 10)
+            cand = "".join(c2)
+            if cand and cand.lower() not in full_low:
+                return cand
+    # Sample a genuine real word matched in length and casing (never misspelled gibberish)
+    tlen = len(cue)
+    near = [w for w in _CLEAN_FALLBACK_TOKENS if abs(len(w) - tlen) <= 3 and w.lower() not in full_low]
+    pool = near or [w for w in _CLEAN_FALLBACK_TOKENS if w.lower() not in full_low]
+    if pool:
+        return _match_word_case(rng.choice(pool), cue)
+    return None
+
+
+def build_balanced_abstention_qa(
+    ann: OCRAnnotation,
+    rng: random.Random,
+    *,
+    negative_pool: Any = None,
+    sample: Any = None,
+    prompt_split: str = "train",
+) -> tuple[str, bool, str | None]:
     """
     Build a (question, is_answerable, answer_or_none) pair using the EXACT SAME question templates
-    for both answerable and unanswerable cases, so a blind policy cannot tell them apart from wording.
+    for both answerable and unanswerable cases, and real cross-image tokens for unanswerable lookups.
     """
+    from .prompts import VQA_GROUNDED_LINE_LOOKUP_QUESTIONS, pick_prompt
+
     lines = [ln.text.strip() for _, _, ln in ann.all_lines() if ln.text.strip()]
     full_text = "\n".join(lines)
     full_low = full_text.lower()
@@ -358,7 +419,7 @@ def build_balanced_abstention_qa(ann: OCRAnnotation, rng: random.Random) -> tupl
             if len(uniq_vals) == 1:
                 answerable_entity.append((rng.choice(qs), uniq_vals[0]))
 
-    # 2. Also build matched-template token-line lookup pairs (same template for present vs absent token!)
+    # 2. Matched-template token-line lookup pairs (identical templates for present vs absent token)
     from collections import Counter
 
     tok_counts: Counter[str] = Counter()
@@ -378,39 +439,30 @@ def build_balanced_abstention_qa(ann: OCRAnnotation, rng: random.Random) -> tupl
     want_answerable = bool(lines) and (rng.random() < 0.50)
 
     if want_answerable:
-        # Prefer entity question if one exists (exact match with unanswerable templates!)
         if answerable_entity and (not uniq_cands or rng.random() < 0.60):
             q, ans = rng.choice(answerable_entity)
             return q, True, ans
         if uniq_cands:
             ans_txt, cue = rng.choice(uniq_cands)
-            return f'What is the full text line containing "{cue}" in this image?', True, ans_txt
+            q = pick_prompt(VQA_GROUNDED_LINE_LOOKUP_QUESTIONS, rng, split=prompt_split, cue=cue)  # type: ignore[arg-type]
+            return q, True, ans_txt
         if answerable_entity:
             q, ans = rng.choice(answerable_entity)
             return q, True, ans
 
     # Unanswerable branch: match the same template family as answerable so wording doesn't leak!
     if uniq_cands and (not unanswerable_entity or rng.random() < 0.50):
-        # Perturb a real unique token so it looks in-domain yet is provably absent from full_text
-        for _ in range(12):
-            _, cue = rng.choice(uniq_cands)
-            chars = list(cue)
-            d_idxs = [i for i, c in enumerate(chars) if c.isdigit()]
-            a_idxs = [i for i, c in enumerate(chars) if c.isascii() and c.isalpha()]
-            if d_idxs:
-                for i in rng.sample(d_idxs, k=min(len(d_idxs), rng.randint(1, 2))):
-                    chars[i] = str((int(chars[i]) + rng.randint(1, 8)) % 10)
-            elif len(a_idxs) >= 2:
-                for i in rng.sample(a_idxs, k=min(len(a_idxs), rng.randint(2, 3))):
-                    c = chars[i]
-                    pool = "bcdfghjklmnpqrstvwxz" if c.lower() not in "aeiou" else "aeiou"
-                    rep = rng.choice([x for x in pool if x != c.lower()] or ["x"])
-                    chars[i] = rep.upper() if c.isupper() else rep
-            else:
-                chars.append(str(rng.randint(10, 99)))
-            fake_cue = "".join(chars)
-            if fake_cue and fake_cue.lower() not in full_low:
-                return f'What is the full text line containing "{fake_cue}" in this image?', False, None
+        _, ref_cue = rng.choice(uniq_cands)
+        neg_cue: str | None = None
+        if negative_pool is not None and sample is not None:
+            neg_cue = negative_pool.sample_negative_token(
+                sample, rng, prefer_len=len(ref_cue), forbid_text_lower=full_low
+            )
+        if not neg_cue:
+            neg_cue = _clean_fallback_token(ref_cue, full_low, rng)
+        if neg_cue and neg_cue.lower() not in full_low:
+            q = pick_prompt(VQA_GROUNDED_LINE_LOOKUP_QUESTIONS, rng, split=prompt_split, cue=neg_cue)  # type: ignore[arg-type]
+            return q, False, None
 
     if unanswerable_entity:
         return rng.choice(unanswerable_entity), False, None

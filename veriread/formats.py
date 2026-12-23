@@ -41,7 +41,14 @@ class DynamicSchemaSpec:
     coord_scale: CoordScale = "norm1000"
     extra_fields: list[str] = field(default_factory=list)  # subset of ["type", "language", "script", "colors"]
 
-    def prompt_description(self, img_size: tuple[int, int] | None = None) -> str:
+    def prompt_description(
+        self,
+        img_size: tuple[int, int] | None = None,
+        rng: random.Random | None = None,
+        split: Literal["train", "eval", "all"] = "train",
+    ) -> str:
+        from .prompts import FORMAT_DYNAMIC_JSON_WRAPPERS, pick_prompt
+
         scale_desc = {
             "norm100": "normalized floats in [0.0, 100.0]",
             "norm1000": "integers normalized to [0, 1000]",
@@ -58,7 +65,10 @@ class DynamicSchemaSpec:
                 fields.append('"colors": ["#RRGGBB", ...]')
             else:
                 fields.append(f'"{ef}": string | null')
-        return f'Return ONLY valid JSON matching: {{"{self.root_key}": [{{' + ", ".join(fields) + "}]}"
+        schema_str = f'{{"{self.root_key}": [{{' + ", ".join(fields) + "}]}"
+        if rng is not None:
+            return pick_prompt(FORMAT_DYNAMIC_JSON_WRAPPERS, rng, split=split, schema=schema_str)
+        return f"Return ONLY valid JSON matching: {schema_str}"
 
     def to_json_schema(self, img_size: tuple[int, int] | None = None) -> dict[str, Any]:
         """Build a strict JSON Schema (additionalProperties: false, exact bounds, enums, regexes)."""

@@ -852,5 +852,153 @@ def test_second_round_audit_invariants(tmp_path: Path):
     assert (time.time() - t0) < 1.0 and rb_dense.total >= 0.999
 
 
+def test_prompt_diversity_holdout_and_real_negatives(tmp_path: Path):
+    """Verify pick_prompt brace unescaping, train/eval prompt holdout, format diversity, and real cross-image negatives."""
+    import re
+    from veriread import prompts, score_image_complexity
+    from veriread.dataset import OCRDataset, OCRSample
+    from veriread.tasks import NegativeLinePool
+
+    img_p = tmp_path / "dummy.png"
+    Image.new("RGB", (800, 600), (255, 255, 255)).save(img_p)
+
+    # 1. pick_prompt always formats escaped braces even with zero kwargs (fixes literal {{ }} bug)
+    for seed in range(25):
+        out_ori = prompts.pick_prompt(prompts.ORIENTATION_TRAP_DIAGNOSE_PROMPTS, random.Random(seed))
+        out_tbl = prompts.pick_prompt(prompts.TABLE_RELATIONS_JSON_PROMPTS, random.Random(seed))
+        assert "{{" not in out_ori and "}}" not in out_ori and '{"orientation":' in out_ori
+        assert "{{" not in out_tbl and "}}" not in out_tbl and '{"relations":' in out_tbl
+
+    # 2. Every major prompt family has >= 20 train phrasings and strict 0% train/eval overlap
+    major_families = [
+        prompts.FULL_OCR_PROMPTS,
+        prompts.GROUNDED_OCR_PROMPTS,
+        prompts.VQA_GROUNDED_PROMPTS,
+        prompts.STRICT_SCHEMA_PROMPTS,
+        prompts.ORIENTATION_TRAP_DIAGNOSE_PROMPTS,
+        prompts.ORIENTATION_TRAP_OCR_PROMPTS,
+        prompts.SPOT_TEXT_PROMPTS,
+        prompts.UNIT_TEST_OCR_PROMPTS,
+        prompts.OCR_VERIFY_CORRECT_PROMPTS,
+        prompts.REGION_OCR_PROMPTS,
+        prompts.FILTERED_OCR_PROMPTS,
+        prompts.VQA_PRESENCE_PROMPTS,
+    ]
+    for fam in major_families:
+        tr = prompts.select_prompt_pool(fam, "train")
+        ev = prompts.select_prompt_pool(fam, "eval")
+        assert len(tr) >= 20, f"Expected >=20 train phrasings, got {len(tr)}"
+        assert len(ev) >= 2, f"Expected >=2 eval holdout phrasings, got {len(ev)}"
+        assert set(tr).isdisjoint(set(ev))
+
+    # 3. Format instructions vary in training AND hold out eval-only phrasings with 0% overlap
+    for fmt_fam in [
+        prompts.FORMAT_PLAIN_TEXT_PROMPTS,
+        prompts.FORMAT_MARKDOWN_PROMPTS,
+        prompts.FORMAT_XML_PROMPTS,
+        prompts.FORMAT_JSON_LINES_PROMPTS,
+        prompts.FORMAT_JSON_BLOCKS_PROMPTS,
+        prompts.FORMAT_JSON_CANONICAL_PROMPTS,
+        prompts.FORMAT_DYNAMIC_JSON_WRAPPERS,
+    ]:
+        tr = prompts.select_prompt_pool(fmt_fam, "train")
+        ev = prompts.select_prompt_pool(fmt_fam, "eval")
+        assert len(tr) >= 8 and len(ev) >= 2 and set(tr).isdisjoint(set(ev))
+
+    # 4. End-to-end TaskGenerator train vs eval produces 0% opening/format overlap and 0 literal {{ }}
+    def _mk_sample(sid: str, code: str, lang: str, texts: list[str]) -> OCRSample:
+        objs = [
+            Text(
+                type="paragraph",
+                language=lang,
+                script="Latn",
+                lines=[
+                    TextLine(
+                        text=t,
+                        polygon=[
+                            Point(x=10, y=10 + 8 * i),
+                            Point(x=85, y=10 + 8 * i),
+                            Point(x=85, y=15 + 8 * i),
+                            Point(x=10, y=15 + 8 * i),
+                        ],
+                    )
+                    for i, t in enumerate(texts)
+                ],
+            )
+        ]
+        ann = OCRAnnotation(objects=objs)
+        return OCRSample(
+            sample_id=sid,
+            code=code,
+            image_path=img_p,
+            annotation=ann,
+            meta={"id": sid, "code": code, "width": 800, "height": 600},
+            complexity=score_image_complexity(ann, code=code),
+        )
+
+    corpus = [
+        _mk_sample("A1__en1", "A1", "en", ["Annual Financial Summary", "Revenue grew twelve percent", "Board approved budget"]),
+        _mk_sample("A1__en2", "A1", "en", ["Quarterly Audit Report", "Operating expenses declined", "Shareholder meeting scheduled"]),
+        _mk_sample("A1__en3", "A1", "en", ["Employee Handbook Edition", "Standard safety procedures", "Regional branch directory"]),
+        _mk_sample("A1__de1", "A1", "de", ["Jahresbericht Vorstand", "Umsatz steigt deutlich", "Prüfung abgeschlossen"]),
+        _mk_sample("A1__de2", "A1", "de", ["Kundenservice Abteilung", "Lieferung innerhalb Tagen", "Vertrag gültig sofort"]),
+    ]
+    ds = OCRDataset(corpus)
+    train_gen = TaskGenerator(dataset=ds, prompt_split="train")
+    eval_gen = TaskGenerator(dataset=ds, prompt_split="eval")
+
+    train_openings: set[str] = set()
+    eval_openings: set[str] = set()
+    for i in range(120):
+        sp_tr = train_gen.generate(corpus[0], 0.75, random.Random(i), forced_task_type="full_ocr", forced_format="markdown")
+        sp_ev = eval_gen.generate(corpus[0], 0.75, random.Random(i), forced_task_type="full_ocr", forced_format="markdown")
+        assert "{{" not in sp_tr.prompt and "}}" not in sp_tr.prompt
+        assert "{{" not in sp_ev.prompt and "}}" not in sp_ev.prompt
+        train_openings.add(sp_tr.prompt.splitlines()[0])
+        eval_openings.add(sp_ev.prompt.splitlines()[0])
+    assert train_openings.isdisjoint(eval_openings)
+    assert len(train_openings) >= 15
+
+    # 5. Cross-image NegativeLinePool produces real same-(code, lang) lines/tokens (never misspelled!)
+    en_other_lines = {
+        ln.text.strip()
+        for s in corpus[1:3]
+        for _, _, ln in s.annotation.all_lines()
+    }
+    en_other_tokens = {
+        w
+        for txt in en_other_lines
+        for w in re.findall(r"[^\s,.;:!?()\[\]\"']+", txt)
+        if len(w) >= 4
+    }
+    en1_text_low = "\n".join(ln.text for _, _, ln in corpus[0].annotation.all_lines()).lower()
+
+    pres_negs = 0
+    spot_negs = 0
+    unans_line_negs = 0
+    for i in range(200):
+        sp_p = train_gen.generate(corpus[0], 0.25, random.Random(i), forced_task_type="vqa_presence")
+        if sp_p.target_vqa and sp_p.target_vqa["answer"] == "no":
+            q = re.search(r'"(.+?)"', sp_p.prompt).group(1)
+            assert q in en_other_lines and q.lower() not in en1_text_low
+            pres_negs += 1
+
+        sp_s = train_gen.generate(corpus[0], 0.80, random.Random(i), forced_task_type="spot_text")
+        if sp_s.metadata.get("is_negative"):
+            q = sp_s.metadata["query_text"]
+            assert q in en_other_lines and q.lower() not in en1_text_low
+            spot_negs += 1
+
+        sp_u = train_gen.generate(corpus[0], 0.30, random.Random(i), forced_task_type="vqa_unanswerable")
+        if sp_u.target_vqa and sp_u.target_vqa.get("answer") == "UNANSWERABLE":
+            m = re.search(r'"([^"]+)"', sp_u.prompt)
+            if m and m.group(1) != "UNANSWERABLE":
+                assert m.group(1) in en_other_tokens and m.group(1).lower() not in en1_text_low
+                unans_line_negs += 1
+
+    assert pres_negs >= 20 and spot_negs >= 10 and unans_line_negs >= 10
+
+
+
 
 

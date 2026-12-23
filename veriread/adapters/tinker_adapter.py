@@ -731,7 +731,10 @@ class OCRRLDataset(RLDataset):
         # Pre-shuffle sample indices deterministically so batches mix categories/sources
         self._shuffled_indices = list(range(len(self.dataset)))
         random.Random(self.seed).shuffle(self._shuffled_indices)
-        self._task_gen = TaskGenerator()
+        self._task_gen = TaskGenerator(
+            dataset=self.dataset,
+            prompt_split="eval" if self.frozen_specs is not None else "train",
+        )
 
     def __len__(self) -> int:
         return self.num_batches

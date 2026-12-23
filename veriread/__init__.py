@@ -14,7 +14,7 @@ from .rl_hygiene import (
     run_episode_async,
 )
 from .schema import FrameOCR, OCRAnnotation, Point, Text, TextLine, TextStyle, VideoOCRAnnotation, polygon_iou
-from .tasks import TaskGenerator, TaskSpec, TaskType
+from .tasks import NegativeLinePool, TaskGenerator, TaskSpec, TaskType
 from .tools import TOOL_SCHEMAS, TOOL_SYSTEM_PROMPT, ToolCall, ToolCallRecord, ToolResult, VisualToolExecutor
 from .transforms import ImageTransform, transform_annotation, transform_image, transform_image_size, transform_polygon
 

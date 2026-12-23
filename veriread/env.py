@@ -5,7 +5,7 @@ import json
 import random
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from PIL import Image
 
@@ -66,10 +66,11 @@ class MultiTurnOCREnv:
         enable_tools: bool = True,
         auto_curriculum: bool = False,
         max_image_side: int = 1600,
+        prompt_split: Literal["train", "eval", "all"] = "train",
     ):
         self.dataset = dataset
         self.scheduler = scheduler or CurriculumScheduler()
-        self.task_generator = task_generator or TaskGenerator()
+        self.task_generator = task_generator or TaskGenerator(dataset=dataset, prompt_split=prompt_split)
         self.reward_engine = reward_engine or RewardEngine()
         self.max_turns = max(1, int(max_turns))
         self.enable_tools = enable_tools
@@ -235,7 +236,7 @@ def build_eval_manifest(
         (0.25, 0.85), (0.85, 0.25),
     ]
     sched = CurriculumScheduler(window=0.20)
-    gen = TaskGenerator()
+    gen = TaskGenerator(dataset=dataset, prompt_split="eval")
     specs: list[TaskSpec] = []
     for i in range(n_tasks):
         ic, tc = grid[i % len(grid)]
