@@ -283,6 +283,141 @@ def train_fireworks_rl(
             _delete_fw_session(api_key, result.get("training_session"))
 
 
+@app.function(
+    image=image,
+    cpu=8.0,
+    memory=16384,
+    timeout=14400,
+    volumes={"/data": data_vol, "/runs": runs_vol},
+    secrets=secrets,
+)
+def eval_base_fireworks(
+    run_name: str = "veriread-inkling2-small-fw-base-eval",
+    base_model: str = "accounts/fireworks/models/inkling-2-small",
+    tokenizer_model: str = "thinkingmachines/Inkling-2-Small",
+    renderer_name: str = "inkling2",
+    training_tier: str = "free",
+    max_completion_tokens: int = 16384,
+    max_seq_len: int = 65536,
+    max_turns: int = 9,
+    max_tool_calls: int = 8,
+    max_image_side: int = 1600,
+    eval_max_rows: int = 305,
+    eval_concurrency: int = 16,
+    eval_manifest: str = "/data/eval_manifest_305.jsonl",
+) -> dict[str, Any]:
+    """Evaluate base model (step-0 fresh LoRA init) on eval_manifest_305.jsonl at $0 on free tier."""
+    import asyncio
+    from types import SimpleNamespace
+
+    for p in ("/opt/veriread", "/opt/fw_cookbook"):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    from fireworks.training.sdk import FiretitanServiceClient
+    from training.utils.supervised import load_tokenizer
+
+    from veriread.adapters.fireworks_adapter import (
+        FireworksVeriReadConfig,
+        build_veriread_eval_rows,
+        make_veriread_evaluation_fn,
+        make_veriread_rollout_fn,
+    )
+
+    api_key = os.environ["FIREWORKS_API_KEY"]
+    log_dir = Path(f"/runs/{run_name}")
+    log_dir.mkdir(parents=True, exist_ok=True)
+    eval_rows = build_veriread_eval_rows(
+        eval_manifest, max_rows=eval_max_rows if eval_max_rows > 0 else None
+    )
+
+    tokenizer = load_tokenizer(tokenizer_model, None, base_model=base_model)
+    service = FiretitanServiceClient(
+        api_key=api_key,
+        base_url="https://api.fireworks.ai/training/v1/serverless",
+    )
+    session_name: str | None = None
+    sampling_client: Any = None
+    stop_commit = threading.Event()
+
+    def _commit_worker() -> None:
+        while not stop_commit.wait(120.0):
+            try:
+                runs_vol.commit()
+            except Exception:
+                pass
+
+    committer = threading.Thread(target=_commit_worker, daemon=True)
+    committer.start()
+
+    try:
+        tc = service.create_lora_training_client(
+            base_model=base_model,
+            rank=16,
+            training_tier=training_tier,
+        )
+        session_name = service.training_session_name
+        print(
+            f"[fw-eval-base] Created session={service.training_session_id} "
+            f"(n={len(eval_rows)}, max_tools={max_tool_calls}, max_turns={max_turns}, max_tok={max_completion_tokens})",
+            flush=True,
+        )
+        snapshot = tc.save_weights_for_sampler("base-init").result().path
+        sampling_client = service.create_sampling_client(
+            model_path=snapshot,
+            tokenizer=tokenizer,
+        )
+
+        setup = SimpleNamespace(
+            sampler=sampling_client.deployment_sampler,
+            tokenizer=tokenizer,
+            tokenizer_id=tokenizer_model,
+            base_model=base_model,
+            sample_kwargs={},
+        )
+        vr_cfg = FireworksVeriReadConfig(
+            renderer_name=renderer_name,
+            max_turns=max_turns,
+            max_tool_calls=max_tool_calls,
+            enable_tools=True,
+            max_image_side=max_image_side,
+            max_prompt_tokens=max_seq_len,
+            eval_max_completion_tokens=max_completion_tokens,
+            eval_transcript_log_path=str(log_dir / "eval_transcripts.jsonl"),
+        )
+        rollout_fn = make_veriread_rollout_fn(setup, cfg=vr_cfg)
+        eval_fn = make_veriread_evaluation_fn(eval_rows, max_concurrency=eval_concurrency)
+
+        t0 = time.time()
+        metrics = asyncio.run(eval_fn(0, rollout_fn))
+        metrics["eval/wall_time"] = time.time() - t0
+        metrics["step"] = 0
+        metrics["config"] = {
+            "base_model": base_model,
+            "renderer_name": renderer_name,
+            "max_turns": max_turns,
+            "max_tool_calls": max_tool_calls,
+            "max_completion_tokens": max_completion_tokens,
+        }
+        (log_dir / "eval_base_results.json").write_text(
+            json.dumps(metrics, indent=2) + "\n", encoding="utf-8"
+        )
+        print(f"[fw-eval-base] Done: eval/total={metrics['eval/total']:.4f}", flush=True)
+        return metrics
+    finally:
+        stop_commit.set()
+        if sampling_client is not None:
+            try:
+                sampling_client.close()
+            except Exception:
+                pass
+        _delete_fw_session(api_key, session_name)
+        try:
+            runs_vol.commit()
+        except Exception:
+            pass
+
+
 @app.local_entrypoint()
 def main(
     mode: str = "smoke",
@@ -295,7 +430,9 @@ def main(
     prompt_groups_per_step: int = 8,
     completions_per_prompt: int = 4,
     max_concurrency: int = 8,
-    max_completion_tokens: int = 8192,
+    max_completion_tokens: int = 16384,
+    max_turns: int = 9,
+    max_tool_calls: int = 8,
     lora_rank: int = 32,
     learning_rate: float = 5e-5,
     dcp_save_interval: int = 10,
@@ -334,6 +471,20 @@ def main(
             cleanup_session=True,
         )
         print("Smoke result:", json.dumps(res, indent=2, default=str))
+    elif mode == "eval_base":
+        rname = run_name or "veriread-inkling2-small-fw-base-eval"
+        call = eval_base_fireworks.spawn(
+            run_name=rname,
+            base_model=base_model,
+            tokenizer_model=tokenizer_model,
+            renderer_name=renderer_name,
+            training_tier=training_tier,
+            max_completion_tokens=max_completion_tokens,
+            max_turns=max_turns,
+            max_tool_calls=max_tool_calls,
+            eval_max_rows=eval_max_rows,
+        )
+        print(f"Spawned detached base-eval call: {call.object_id} (run={rname})")
     elif mode == "train":
         rname = run_name or "veriread-inkling2-small-fw-free"
         call = train_fireworks_rl.spawn(
@@ -348,6 +499,8 @@ def main(
             min_group_size=max(2, completions_per_prompt // 2),
             max_concurrency_rollout_sample=max_concurrency,
             max_completion_tokens=max_completion_tokens,
+            max_turns=max_turns,
+            max_tool_calls=max_tool_calls,
             lora_rank=lora_rank,
             lora_alpha=lora_rank,
             learning_rate=learning_rate,
@@ -361,4 +514,4 @@ def main(
         )
         print(f"Spawned detached training call: {call.object_id} (run={rname})")
     else:
-        raise ValueError(f"Unknown mode {mode!r}; expected 'smoke' or 'train'")
+        raise ValueError(f"Unknown mode {mode!r}; expected 'smoke', 'eval_base', or 'train'")
