@@ -469,8 +469,8 @@ def _compute_grounded_tool_bonus(
     hist = tool_history or []
     n_calls = len(hist) if hist else tool_calls_used
     penalty = 0.0
-    if n_calls > 4:
-        penalty -= 0.05 * (n_calls - 4)
+    if n_calls > 8:
+        penalty -= 0.05 * (n_calls - 8)
 
     if not hist:
         # Backward-compatible fallback when only tool_calls_used integer is provided
