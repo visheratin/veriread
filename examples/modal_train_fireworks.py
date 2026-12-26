@@ -1,0 +1,357 @@
+"""
+Modal CPU launcher for training VLMs (Inkling 2 Small) on VeriRead via Fireworks Serverless Training.
+
+Architecture:
+  - Modal runs a cheap CPU-only container (no GPU needed) with two persistent Volumes:
+      * `ocr-rl-data` mounted at `/data` (cached dataset images + GT + eval_manifest_305.jsonl)
+      * `ocr-rl-runs` mounted at `/runs` (Fireworks RL logs, metrics.jsonl, eval transcripts)
+  - Fireworks' shared serverless GPUs execute all rollout sampling, LoRA forward/backward, and optim_step.
+
+Setup:
+    modal secret create --force ocr-rl-fireworks-secret FIREWORKS_API_KEY="$FIREWORKS_API_KEY"
+
+Usage:
+    # 1. Quick 1-step end-to-end multimodal RL smoke test on Inkling 2 Small (free tier)
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run veriread/examples/modal_train_fireworks.py --mode smoke
+
+    # 2. Full detached RL training run (up to 24h per job)
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run --detach veriread/examples/modal_train_fireworks.py \
+        --mode train --run-name veriread-inkling2-small-fw-free
+"""
+from __future__ import annotations
+
+import functools
+import json
+import os
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+import modal
+
+APP_NAME = "veriread-fireworks-rl"
+FW_SECRET_NAME = "ocr-rl-fireworks-secret"
+TINKER_SECRET_NAME = "ocr-rl-tinker-secrets"
+DATA_VOLUME_NAME = "ocr-rl-data"
+RUNS_VOLUME_NAME = "ocr-rl-runs"
+
+_LOCAL_PKG_DIR = Path(__file__).resolve().parents[1]
+
+app = modal.App(APP_NAME)
+data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True)
+runs_vol = modal.Volume.from_name(RUNS_VOLUME_NAME, create_if_missing=True)
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git", "libgl1", "libglib2.0-0")
+    .pip_install(
+        "torch>=2.10.0",
+        extra_index_url="https://download.pytorch.org/whl/cpu",
+    )
+    .pip_install(
+        "fireworks-ai[training]>=1.2.43",
+        "transformers>=4.45.0",
+        "huggingface_hub>=0.24.0",
+        "hf_transfer>=0.1.8",
+        "pydantic>=2.6.0",
+        "pillow>=10.0.0",
+        "numpy",
+    )
+    .run_commands(
+        "git clone --depth 1 https://github.com/fw-ai-external/cookbook.git /opt/fw_cookbook",
+    )
+    .env({
+        "PYTHONPATH": "/opt/veriread:/opt/fw_cookbook",
+        "HF_HUB_ENABLE_HF_TRANSFER": "1",
+        "HF_HOME": "/tmp/hf_cache",
+    })
+    .add_local_dir(str(_LOCAL_PKG_DIR), remote_path="/opt/veriread")
+)
+
+secrets = [
+    modal.Secret.from_name(FW_SECRET_NAME),
+    modal.Secret.from_name(TINKER_SECRET_NAME),
+]
+
+
+def _delete_fw_session(api_key: str, session_name: str | None) -> None:
+    if not session_name:
+        return
+    # session_name may be either "accounts/<acct>/trainingSessions/ts-..." or bare "ts-..."
+    if not session_name.startswith("accounts/"):
+        return
+    url = f"https://api.fireworks.ai/v1/{session_name}"
+    req = urllib.request.Request(
+        url,
+        method="DELETE",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            print(f"[cleanup] DELETE {session_name} -> HTTP {resp.status}", flush=True)
+    except Exception as exc:
+        print(f"[cleanup] DELETE {session_name} failed: {exc}", flush=True)
+
+
+@app.function(
+    image=image,
+    cpu=8.0,
+    memory=16384,
+    timeout=86400,
+    volumes={"/data": data_vol, "/runs": runs_vol},
+    secrets=secrets,
+)
+def train_fireworks_rl(
+    run_name: str = "veriread-inkling2-small-fw-free",
+    base_model: str = "accounts/fireworks/models/inkling-2-small",
+    tokenizer_model: str = "thinkingmachines/Inkling-2-Small",
+    renderer_name: str = "inkling2",
+    training_tier: str = "free",
+    num_train_rows: int = 8000,
+    prompt_groups_per_step: int = 8,
+    completions_per_prompt: int = 4,
+    min_group_size: int = 2,
+    max_concurrency_rollout_sample: int = 8,
+    max_completion_tokens: int = 8192,
+    max_seq_len: int = 65536,
+    temperature: float = 1.0,
+    lora_rank: int = 32,
+    lora_alpha: int = 32,
+    learning_rate: float = 5e-5,
+    dcp_save_interval: int = 10,
+    evaluation_interval: int = 25,
+    eval_max_rows: int = 305,
+    eval_concurrency: int = 16,
+    max_turns: int = 5,
+    max_tool_calls: int = 4,
+    single_turn_prob: float = 0.30,
+    max_image_side: int = 1600,
+    shape_reward: bool = False,
+    reward_scale: float = 2.0,
+    seed: int = 42,
+    init_from_checkpoint: str = "",
+    step_offset: int = 0,
+    cleanup_session: bool = True,
+    eval_manifest: str = "/data/eval_manifest_305.jsonl",
+    quality_flags: str = "/data/quality_flags.jsonl",
+) -> dict[str, Any]:
+    """Run VeriRead GRPO RL training on Fireworks Serverless Training."""
+    for p in ("/opt/veriread", "/opt/fw_cookbook"):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    from training.recipes.experiment import async_rl_loop_serverless
+    from training.recipes.experiment.async_rl_loop_serverless import Config
+    from training.utils.rl.losses import has_reward_variance
+
+    from veriread import OCRDataset
+    from veriread.adapters.fireworks_adapter import (
+        FireworksVeriReadConfig,
+        build_veriread_eval_rows,
+        build_veriread_train_rows,
+        make_veriread_evaluation_fn,
+        make_veriread_rollout_fn,
+    )
+
+    api_key = os.environ["FIREWORKS_API_KEY"]
+    log_dir = Path(f"/runs/{run_name}")
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    data_root = Path("/data/ocr-rl-data")
+    qf = quality_flags if quality_flags and Path(quality_flags).exists() else None
+    em = eval_manifest if eval_manifest and Path(eval_manifest).exists() else None
+
+    t0 = time.time()
+    all_eval_rows = build_veriread_eval_rows(em) if em else []
+    exclude_ids = {r["task"].sample_id for r in all_eval_rows} if all_eval_rows else None
+    eval_rows = all_eval_rows[:eval_max_rows] if (eval_max_rows and eval_max_rows > 0) else all_eval_rows
+
+    print(
+        f"[fw-rl] Loading dataset from {data_root} "
+        f"(quality_flags={qf}, exclude={len(exclude_ids or ())} test IDs)...",
+        flush=True,
+    )
+    ds = OCRDataset.from_hf_local_mirror(
+        data_root,
+        quality_flags_path=qf,
+        gold_only=bool(qf),
+        exclude_sample_ids=exclude_ids,
+    )
+    print(f"[fw-rl] Loaded {len(ds)} train samples in {time.time() - t0:.1f}s", flush=True)
+
+    train_rows = build_veriread_train_rows(
+        ds,
+        num_rows=num_train_rows,
+        seed=seed,
+        single_turn_prob=single_turn_prob,
+    )
+    print(
+        f"[fw-rl] Prepared {len(train_rows)} train tasks, {len(eval_rows)} eval tasks "
+        f"(model={base_model}, renderer={renderer_name}, tier={training_tier})",
+        flush=True,
+    )
+
+    vr_cfg = FireworksVeriReadConfig(
+        renderer_name=renderer_name,
+        max_turns=max_turns,
+        max_tool_calls=max_tool_calls,
+        enable_tools=True,
+        single_turn_prob=single_turn_prob,
+        max_image_side=max_image_side,
+        max_prompt_tokens=max_seq_len,
+        shape_reward=shape_reward,
+        reward_scale=reward_scale,
+        eval_max_completion_tokens=max_completion_tokens,
+        eval_transcript_log_path=str(log_dir / "eval_transcripts.jsonl"),
+    )
+
+    # Keep snapshot_prefix <= 10 chars so server-side checkpoint IDs stay within 17-char user limit
+    cfg = Config(
+        base_model=base_model,
+        tokenizer_model=tokenizer_model,
+        training_tier=training_tier,
+        learning_rate=learning_rate,
+        completions_per_prompt=completions_per_prompt,
+        prompt_groups_per_step=prompt_groups_per_step,
+        max_completion_tokens=max_completion_tokens,
+        max_seq_len=max_seq_len,
+        temperature=temperature,
+        epochs=1,
+        shuffle=False,
+        seed=seed,
+        max_rows=len(train_rows),
+        lora_rank=lora_rank,
+        lora_alpha=lora_alpha,
+        max_concurrency_rollout_sample=max_concurrency_rollout_sample,
+        min_group_size=min_group_size,
+        sample_timeout=1800.0,
+        snapshot_prefix="vr-fw",
+        log_path=str(log_dir),
+        metrics_file=str(log_dir / "metrics.jsonl"),
+        dcp_save_interval=dcp_save_interval,
+        save_final_checkpoint=True,
+        init_from_checkpoint=init_from_checkpoint or None,
+        step_offset=step_offset,
+    )
+
+    stop_commit = threading.Event()
+
+    def _commit_worker() -> None:
+        while not stop_commit.wait(120.0):
+            try:
+                runs_vol.commit()
+            except Exception:
+                pass
+
+    committer = threading.Thread(target=_commit_worker, daemon=True)
+    committer.start()
+
+    result: dict[str, Any] = {}
+    try:
+        result = async_rl_loop_serverless.main(
+            cfg,
+            rollout_fn_factory=functools.partial(make_veriread_rollout_fn, cfg=vr_cfg),
+            dynamic_filter_fn=has_reward_variance,
+            evaluation_fn=(
+                make_veriread_evaluation_fn(eval_rows, max_concurrency=eval_concurrency)
+                if eval_rows
+                else None
+            ),
+            evaluation_interval=evaluation_interval,
+            rows=train_rows,
+        )
+        (log_dir / "result.json").write_text(json.dumps(result, indent=2, default=str) + "\n")
+        print(f"[fw-rl] Finished: {json.dumps(result, default=str)}", flush=True)
+        return result
+    finally:
+        stop_commit.set()
+        try:
+            runs_vol.commit()
+        except Exception:
+            pass
+        if cleanup_session:
+            _delete_fw_session(api_key, result.get("training_session"))
+
+
+@app.local_entrypoint()
+def main(
+    mode: str = "smoke",
+    run_name: str = "",
+    base_model: str = "accounts/fireworks/models/inkling-2-small",
+    tokenizer_model: str = "thinkingmachines/Inkling-2-Small",
+    renderer_name: str = "inkling2",
+    training_tier: str = "free",
+    num_train_rows: int = 8000,
+    prompt_groups_per_step: int = 8,
+    completions_per_prompt: int = 4,
+    max_concurrency: int = 8,
+    max_completion_tokens: int = 8192,
+    lora_rank: int = 32,
+    learning_rate: float = 5e-5,
+    dcp_save_interval: int = 10,
+    evaluation_interval: int = 25,
+    eval_max_rows: int = 305,
+    seed: int = 42,
+    init_from_checkpoint: str = "",
+    step_offset: int = 0,
+    cleanup_session: bool = True,
+) -> None:
+    if mode == "smoke":
+        rname = run_name or "veriread-inkling2-small-fw-smoke"
+        res = train_fireworks_rl.remote(
+            run_name=rname,
+            base_model=base_model,
+            tokenizer_model=tokenizer_model,
+            renderer_name="inkling2_disable_thinking",
+            training_tier=training_tier,
+            num_train_rows=4,
+            prompt_groups_per_step=2,
+            completions_per_prompt=2,
+            min_group_size=2,
+            max_concurrency_rollout_sample=4,
+            max_completion_tokens=1024,
+            lora_rank=16,
+            lora_alpha=32,
+            learning_rate=1e-5,
+            dcp_save_interval=0,
+            evaluation_interval=1,
+            eval_max_rows=4,
+            eval_concurrency=4,
+            max_turns=3,
+            max_tool_calls=2,
+            single_turn_prob=0.5,
+            seed=seed,
+            cleanup_session=True,
+        )
+        print("Smoke result:", json.dumps(res, indent=2, default=str))
+    elif mode == "train":
+        rname = run_name or "veriread-inkling2-small-fw-free"
+        res = train_fireworks_rl.remote(
+            run_name=rname,
+            base_model=base_model,
+            tokenizer_model=tokenizer_model,
+            renderer_name=renderer_name,
+            training_tier=training_tier,
+            num_train_rows=num_train_rows,
+            prompt_groups_per_step=prompt_groups_per_step,
+            completions_per_prompt=completions_per_prompt,
+            min_group_size=max(2, completions_per_prompt // 2),
+            max_concurrency_rollout_sample=max_concurrency,
+            max_completion_tokens=max_completion_tokens,
+            lora_rank=lora_rank,
+            lora_alpha=lora_rank,
+            learning_rate=learning_rate,
+            dcp_save_interval=dcp_save_interval,
+            evaluation_interval=evaluation_interval,
+            eval_max_rows=eval_max_rows,
+            seed=seed,
+            init_from_checkpoint=init_from_checkpoint,
+            step_offset=step_offset,
+            cleanup_session=cleanup_session,
+        )
+        print("Train result:", json.dumps(res, indent=2, default=str))
+    else:
+        raise ValueError(f"Unknown mode {mode!r}; expected 'smoke' or 'train'")
