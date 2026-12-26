@@ -336,7 +336,7 @@ def main(
         print("Smoke result:", json.dumps(res, indent=2, default=str))
     elif mode == "train":
         rname = run_name or "veriread-inkling2-small-fw-free"
-        res = train_fireworks_rl.remote(
+        call = train_fireworks_rl.spawn(
             run_name=rname,
             base_model=base_model,
             tokenizer_model=tokenizer_model,
@@ -359,6 +359,6 @@ def main(
             step_offset=step_offset,
             cleanup_session=cleanup_session,
         )
-        print("Train result:", json.dumps(res, indent=2, default=str))
+        print(f"Spawned detached training call: {call.object_id} (run={rname})")
     else:
         raise ValueError(f"Unknown mode {mode!r}; expected 'smoke' or 'train'")
