@@ -149,9 +149,10 @@ def train_fireworks_rl(
 
     from veriread import OCRDataset
     from veriread.adapters.fireworks_adapter import (
+        AdaptiveTaskSampler,
         FireworksVeriReadConfig,
         build_veriread_eval_rows,
-        build_veriread_train_rows,
+        build_veriread_train_slots,
         make_veriread_evaluation_fn,
         make_veriread_rollout_fn,
     )
@@ -182,15 +183,15 @@ def train_fireworks_rl(
     )
     print(f"[fw-rl] Loaded {len(ds)} train samples in {time.time() - t0:.1f}s", flush=True)
 
-    train_rows = build_veriread_train_rows(
+    adaptive_sampler = AdaptiveTaskSampler(
         ds,
         num_rows=num_train_rows,
-        seed=seed,
         single_turn_prob=single_turn_prob,
     )
+    train_rows = build_veriread_train_slots(num_rows=num_train_rows, seed=seed)
     print(
-        f"[fw-rl] Prepared {len(train_rows)} train tasks, {len(eval_rows)} eval tasks "
-        f"(model={base_model}, renderer={renderer_name}, tier={training_tier})",
+        f"[fw-rl] Prepared {len(train_rows)} adaptive train slots, {len(eval_rows)} eval tasks "
+        f"(model={base_model}, renderer={renderer_name}, tier={training_tier}, adaptive_rebalance=True)",
         flush=True,
     )
 
@@ -253,10 +254,16 @@ def train_fireworks_rl(
     try:
         result = async_rl_loop_serverless.main(
             cfg,
-            rollout_fn_factory=functools.partial(make_veriread_rollout_fn, cfg=vr_cfg),
+            rollout_fn_factory=functools.partial(
+                make_veriread_rollout_fn, cfg=vr_cfg, adaptive_sampler=adaptive_sampler
+            ),
             dynamic_filter_fn=has_reward_variance,
             evaluation_fn=(
-                make_veriread_evaluation_fn(eval_rows, max_concurrency=eval_concurrency)
+                make_veriread_evaluation_fn(
+                    eval_rows,
+                    max_concurrency=eval_concurrency,
+                    adaptive_sampler=adaptive_sampler,
+                )
                 if eval_rows
                 else None
             ),

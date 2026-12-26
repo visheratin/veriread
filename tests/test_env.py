@@ -1002,3 +1002,49 @@ def test_prompt_diversity_holdout_and_real_negatives(tmp_path: Path):
 
 
 
+
+
+def test_adaptive_task_sampler_rebalancing(tmp_path):
+    """AdaptiveTaskSampler upweights low-scoring task types & complexity buckets and caches slots."""
+    from veriread.adapters.fireworks_adapter import (
+        AdaptiveTaskSampler,
+        build_veriread_train_slots,
+        complexity_bucket,
+    )
+
+    ds = _make_sample_dataset(tmp_path)
+    sampler = AdaptiveTaskSampler(ds, num_rows=200, single_turn_prob=0.0)
+
+    # Simulate an eval where hard/grounded tasks score low and low/vqa tasks are near ceiling
+    metrics = sampler.update_from_eval(
+        task_scores={
+            "grounded_ocr": [0.20] * 10,
+            "strict_schema_ocr": [0.30] * 10,
+            "full_ocr": [0.80] * 10,
+            "vqa_unanswerable": [1.00] * 10,
+            "vqa_presence": [0.98] * 10,
+        },
+        complexity_scores={
+            "low": [0.95] * 15,
+            "mid": [0.75] * 15,
+            "high": [0.45] * 15,
+            "hard": [0.25] * 15,
+        },
+    )
+    assert sampler.task_type_weights["grounded_ocr"] > sampler.task_type_weights["full_ocr"]
+    assert sampler.task_type_weights["grounded_ocr"] > sampler.task_type_weights["vqa_unanswerable"]
+    assert sampler.task_type_weights["vqa_unanswerable"] >= sampler.min_weight
+    assert sampler.complexity_probs["hard"] > sampler.complexity_probs["high"] > sampler.complexity_probs["low"]
+    assert abs(sum(sampler.complexity_probs.values()) - 1.0) < 1e-6
+    assert "rebalance/task_weight/grounded_ocr" in metrics
+    assert "rebalance/complexity_prob/hard" in metrics
+
+    # Slot caching: repeated resolves of the same slot return the exact same TaskSpec (GRPO group parity)
+    slots = build_veriread_train_slots(num_rows=100, seed=7)
+    t1, en1 = sampler.resolve_row(slots[0])
+    t2, en2 = sampler.resolve_row(slots[0])
+    assert t1 is t2 and en1 == en2
+
+    # Empirical check: hard+high buckets dominate over low bucket after rebalancing
+    buckets = [complexity_bucket(sampler.resolve_row(s)[0].task_complexity) for s in slots]
+    assert buckets.count("hard") + buckets.count("high") > buckets.count("low") * 3

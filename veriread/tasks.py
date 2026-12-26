@@ -6,7 +6,7 @@ import random
 import re
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import Any, Iterable, Literal
+from typing import Any, Iterable, Literal, Mapping
 
 from .dataset import OCRDataset, OCRSample
 from .formats import DynamicSchemaSpec, OutputFormat, render_target, sample_dynamic_schema
@@ -498,6 +498,7 @@ class TaskGenerator:
         forced_format: OutputFormat | None = None,
         single_turn: bool = False,
         prompt_split: PromptSplit | None = None,
+        task_type_weights: Mapping[str, float] | None = None,
     ) -> TaskSpec:
         split: PromptSplit = prompt_split or self.prompt_split
         tc = max(0.0, min(1.0, float(task_complexity)))
@@ -540,7 +541,9 @@ class TaskGenerator:
                 spec.metadata["single_turn"] = True
             return spec
 
-        task_type = forced_task_type or self._pick_task_type(sample, tc, rng, single_turn=single_turn)
+        task_type = forced_task_type or self._pick_task_type(
+            sample, tc, rng, single_turn=single_turn, task_type_weights=task_type_weights
+        )
 
         dispatch = {
             "vqa_presence": lambda: self._make_vqa_presence(tid, sample, img_size, tc, rng, split),
@@ -574,7 +577,14 @@ class TaskGenerator:
         tc: float,
         rng: random.Random,
         single_turn: bool = False,
+        task_type_weights: Mapping[str, float] | None = None,
     ) -> TaskType:
+        def _choose(pool: list[TaskType]) -> TaskType:
+            if not task_type_weights:
+                return rng.choice(pool)
+            weights = [max(1e-6, float(task_type_weights.get(t, 1.0))) for t in pool]
+            return rng.choices(pool, weights=weights, k=1)[0]
+
         has_num = bool(extract_numeric_reasoning_candidates(sample.annotation))
         has_rule = bool(extract_reliable_rules(sample.annotation))
         has_table = extract_table_grid(sample.annotation) is not None
@@ -604,7 +614,7 @@ class TaskGenerator:
                 pool.append("vqa_rule_logic")
             if has_table:
                 pool.extend(["table_cell_relation", "table_cell_relation"])
-            return rng.choice(pool)
+            return _choose(pool)
 
         if tc < 0.20:
             pool = ["vqa_count", "vqa_reading_order", "vqa_presence", "vqa_unanswerable"]
@@ -655,7 +665,7 @@ class TaskGenerator:
                 pool.append("vqa_numeric_reasoning")
             if has_table:
                 pool.extend(["table_cell_relation", "table_cell_relation"])
-        return rng.choice(pool)
+        return _choose(pool)
 
     # ---- Classic VQA (now with diverse prompt pools & cross-image real negatives) ----
 
