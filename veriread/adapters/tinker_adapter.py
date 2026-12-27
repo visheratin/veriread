@@ -678,7 +678,7 @@ class OCRRLDataset(RLDataset):
         model_name: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free",
         renderer_name: str | None = None,
         thinking_effort: float | None = 0.9,
-        training_efforts: tuple[float, ...] | None = (0.25, 0.5, 0.75, 0.9),
+        training_efforts: tuple[float, ...] | None = (0.9,),
         image_complexity_start: float = 0.35,
         image_complexity_end: float = 0.88,
         task_complexity_start: float = 0.35,
@@ -921,7 +921,7 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
     model_name: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
     renderer_name: str | None = None
     thinking_effort: float | None = 0.9
-    training_efforts: tuple[float, ...] | None = (0.25, 0.5, 0.75, 0.9)
+    training_efforts: tuple[float, ...] | None = (0.9,)
     eval_thinking_effort: float | None = 0.9
     batch_size: int = 16
     group_size: int = 8
@@ -947,7 +947,7 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
     exclude_sample_ids_path: str | None = None
     eval_transcript_log_path: str | None = None
     gold_only: bool = False
-    max_train_lines: int | None = 150
+    max_train_lines: int | None = None
     adaptive_rebalance: bool = True
 
     async def __call__(self) -> tuple[OCRRLDataset, OCRRLDataset | None]:
