@@ -729,6 +729,7 @@ class OCRRLDataset(RLDataset):
         self.eval_transcript_log_path = eval_transcript_log_path
         self.eval_size = max(0, int(eval_size))
         self._eval_passes_seen = 0
+        self._last_rebalance_line_count = 0
         self._adaptive_active = False
         self._adaptive: Any = None
         if self.adaptive_rebalance:
@@ -765,15 +766,16 @@ class OCRRLDataset(RLDataset):
             lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
         except Exception:
             return
-        completed_passes = len(lines) // self.eval_size
-        if completed_passes <= self._eval_passes_seen:
+        min_new = max(1, int(0.8 * self.eval_size))
+        if len(lines) - self._last_rebalance_line_count < min_new:
             return
 
         from collections import defaultdict
         from .fireworks_adapter import complexity_bucket
 
-        start = (completed_passes - 1) * self.eval_size
-        chunk = lines[start : start + self.eval_size]
+        chunk = lines[self._last_rebalance_line_count :]
+        if len(chunk) > self.eval_size:
+            chunk = chunk[-self.eval_size :]
         task_scores: dict[str, list[float]] = defaultdict(list)
         complexity_scores: dict[str, list[float]] = defaultdict(list)
         for ln in chunk:
@@ -791,8 +793,10 @@ class OCRRLDataset(RLDataset):
                 complexity_scores[complexity_bucket(float(tc))].append(score)
 
         metrics = self._adaptive.update_from_eval(task_scores, complexity_scores)
-        self._eval_passes_seen = completed_passes
+        self._eval_passes_seen += 1
+        self._last_rebalance_line_count = len(lines)
         self._adaptive_active = True
+        completed_passes = self._eval_passes_seen
         try:
             log_rec = {
                 "eval_pass": completed_passes,
