@@ -822,6 +822,8 @@ def make_veriread_evaluation_fn(
     *,
     max_concurrency: int = 16,
     adaptive_sampler: AdaptiveTaskSampler | None = None,
+    skip_step: int | None = None,
+    eval_every_multiple: int | None = None,
 ) -> Callable[[int, Callable[..., Any]], Any]:
     """Held-out evaluation callback for `async_rl_loop_serverless`.
 
@@ -831,6 +833,11 @@ def make_veriread_evaluation_fn(
     """
 
     async def evaluate(step: int, rollout_fn: Callable[..., Any]) -> dict[str, float]:
+        if skip_step is not None and step == skip_step:
+            print(f"[eval step={step}] skipped (resume step_offset)", flush=True)
+            return {}
+        if eval_every_multiple and step > 0 and (step % eval_every_multiple != 0):
+            return {}
         sem = asyncio.Semaphore(max(1, int(max_concurrency)))
 
         async def _one(row: Mapping[str, Any]) -> tuple[Mapping[str, Any], Any]:

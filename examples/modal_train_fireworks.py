@@ -251,6 +251,11 @@ def train_fireworks_rl(
     committer = threading.Thread(target=_commit_worker, daemon=True)
     committer.start()
 
+    import math
+
+    loop_eval_interval = (
+        math.gcd(step_offset, evaluation_interval) if step_offset > 0 else evaluation_interval
+    )
     result: dict[str, Any] = {}
     try:
         result = async_rl_loop_serverless.main(
@@ -264,11 +269,13 @@ def train_fireworks_rl(
                     eval_rows,
                     max_concurrency=eval_concurrency,
                     adaptive_sampler=adaptive_sampler,
+                    skip_step=step_offset if step_offset > 0 else None,
+                    eval_every_multiple=evaluation_interval if step_offset > 0 else None,
                 )
                 if eval_rows
                 else None
             ),
-            evaluation_interval=evaluation_interval,
+            evaluation_interval=max(1, loop_eval_interval),
             rows=train_rows,
         )
         (log_dir / "result.json").write_text(json.dumps(result, indent=2, default=str) + "\n")
