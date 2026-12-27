@@ -285,10 +285,10 @@ class OCRMessageEnv(MessageEnv):
         task: TaskSpec,
         renderer: Any | None = None,
         reward_engine: RewardEngine | None = None,
-        max_turns: int = 5,
+        max_turns: int = 9,
         enable_tools: bool = True,
         max_image_side: int = 1600,
-        max_tool_calls: int | None = None,
+        max_tool_calls: int | None = 8,
         transcript_log_path: str | None = None,
         shape_reward: bool = False,
         reward_scale: float = 2.0,
@@ -570,10 +570,10 @@ class OCREnvGroupBuilder(EnvGroupBuilder):
     model_name: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free"
     renderer_name: str | None = None
     thinking_effort: float | None = None
-    max_turns: int = 5
+    max_turns: int = 9
     enable_tools: bool = True
     max_image_side: int = 1600
-    max_tool_calls: int | None = None
+    max_tool_calls: int | None = 8
     terminate_on_length: bool = True
     transcript_log_path: str | None = None
     shape_reward: bool = False
@@ -686,16 +686,19 @@ class OCRRLDataset(RLDataset):
         task_complexity_std: float = 0.22,
         hard_task_prob: float = 0.20,
         curriculum_window: float = 0.25,
-        max_turns: int = 5,
+        max_turns: int = 9,
         enable_tools: bool = True,
         single_turn_prob: float = 0.30,
         shape_reward: bool = False,
         reward_scale: float = 2.0,
         min_group_reward_std: float = 0.0,
         max_image_side: int = 1600,
-        max_tool_calls: int | None = None,
+        max_tool_calls: int | None = 8,
         frozen_specs: list[TaskSpec] | None = None,
         transcript_log_path: str | None = None,
+        adaptive_rebalance: bool = True,
+        eval_transcript_log_path: str | None = None,
+        eval_size: int = 0,
     ):
         self.dataset = dataset
         self.batch_size = max(1, int(batch_size))
@@ -722,6 +725,20 @@ class OCRRLDataset(RLDataset):
         self.max_tool_calls = max_tool_calls
         self.frozen_specs = frozen_specs
         self.transcript_log_path = transcript_log_path
+        self.adaptive_rebalance = bool(adaptive_rebalance) and (frozen_specs is None)
+        self.eval_transcript_log_path = eval_transcript_log_path
+        self.eval_size = max(0, int(eval_size))
+        self._eval_passes_seen = 0
+        self._adaptive_active = False
+        self._adaptive: Any = None
+        if self.adaptive_rebalance:
+            from .fireworks_adapter import AdaptiveTaskSampler
+
+            self._adaptive = AdaptiveTaskSampler(
+                self.dataset,
+                num_rows=max(1, int(num_batches) * self.batch_size),
+                single_turn_prob=self.single_turn_prob,
+            )
 
         if self.frozen_specs is not None:
             self.num_batches = max(1, (len(self.frozen_specs) + self.batch_size - 1) // self.batch_size)
@@ -736,6 +753,65 @@ class OCRRLDataset(RLDataset):
             prompt_split="eval" if self.frozen_specs is not None else "train",
         )
 
+    def _maybe_rebalance_from_eval_transcripts(self) -> None:
+        if not self.adaptive_rebalance or self._adaptive is None:
+            return
+        if not self.eval_transcript_log_path or self.eval_size <= 0:
+            return
+        p = Path(self.eval_transcript_log_path)
+        if not p.exists():
+            return
+        try:
+            lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except Exception:
+            return
+        completed_passes = len(lines) // self.eval_size
+        if completed_passes <= self._eval_passes_seen:
+            return
+
+        from collections import defaultdict
+        from .fireworks_adapter import complexity_bucket
+
+        start = (completed_passes - 1) * self.eval_size
+        chunk = lines[start : start + self.eval_size]
+        task_scores: dict[str, list[float]] = defaultdict(list)
+        complexity_scores: dict[str, list[float]] = defaultdict(list)
+        for ln in chunk:
+            try:
+                rec = json.loads(ln)
+            except Exception:
+                continue
+            rb = rec.get("reward_breakdown") or {}
+            score = float(rb.get("total", 0.0))
+            tt = rec.get("task_type")
+            if tt:
+                task_scores[str(tt)].append(score)
+            tc = rec.get("task_complexity")
+            if tc is not None:
+                complexity_scores[complexity_bucket(float(tc))].append(score)
+
+        metrics = self._adaptive.update_from_eval(task_scores, complexity_scores)
+        self._eval_passes_seen = completed_passes
+        self._adaptive_active = True
+        try:
+            log_rec = {
+                "eval_pass": completed_passes,
+                "n_eval_tasks": len(chunk),
+                "task_type_weights": dict(self._adaptive.task_type_weights),
+                "complexity_probs": dict(self._adaptive.complexity_probs),
+                "metrics": metrics,
+            }
+            with open(p.parent / "adaptive_weights.jsonl", "a", encoding="utf-8") as wf:
+                wf.write(json.dumps(log_rec, ensure_ascii=False) + "\n")
+            print(
+                f"[adaptive] Rebalanced from eval pass #{completed_passes} ({len(chunk)} tasks): "
+                f"complexity_probs={ {k: round(v, 3) for k, v in self._adaptive.complexity_probs.items()} }, "
+                f"top_task_weights={sorted(((k, round(v, 2)) for k, v in self._adaptive.task_type_weights.items()), key=lambda x: -x[1])[:6]}",
+                flush=True,
+            )
+        except Exception:
+            pass
+
     def __len__(self) -> int:
         return self.num_batches
 
@@ -748,6 +824,8 @@ class OCRRLDataset(RLDataset):
             chunk = self.frozen_specs[start : start + self.batch_size]
             return [self._wrap_spec(sp, effort=self.thinking_effort) for sp in chunk]
 
+        self._maybe_rebalance_from_eval_transcripts()
+
         frac = index / max(1, self.num_batches - 1)
         ic_mean = self.image_complexity_start + frac * (self.image_complexity_end - self.image_complexity_start)
         tc_mean = self.task_complexity_start + frac * (self.task_complexity_end - self.task_complexity_start)
@@ -759,10 +837,23 @@ class OCRRLDataset(RLDataset):
             window=self.curriculum_window,
         )
 
+        task_type_weights = dict(self._adaptive.task_type_weights) if (self._adaptive_active and self._adaptive is not None) else None
+        comp_buckets: list[tuple[str, float, float]] | None = None
+        comp_weights: list[float] | None = None
+        if self._adaptive_active and self._adaptive is not None:
+            from .fireworks_adapter import COMPLEXITY_BUCKETS
+
+            comp_buckets = list(COMPLEXITY_BUCKETS)
+            comp_weights = [max(0.01, float(self._adaptive.complexity_probs.get(name, 0.25))) for name, _, _ in comp_buckets]
+
         builders: list[OCREnvGroupBuilder] = []
         for j in range(self.batch_size):
-            # Soft probabilistic task complexity: Gaussian around moving mean + hard-tier exploration tail
-            if self.hard_task_prob > 0.0 and rng.random() < self.hard_task_prob:
+            # Sample task complexity from adaptive hardness buckets once an eval has run,
+            # otherwise fall back to smooth Gaussian curriculum + hard-tier exploration tail.
+            if comp_buckets is not None and comp_weights is not None:
+                _, lo, hi = rng.choices(comp_buckets, weights=comp_weights, k=1)[0]
+                tc_item = rng.uniform(max(0.10, lo), hi)
+            elif self.hard_task_prob > 0.0 and rng.random() < self.hard_task_prob:
                 tc_item = rng.uniform(max(0.50, tc_mean), 1.0)
             elif self.task_complexity_std > 0.0:
                 tc_item = max(0.10, min(1.0, rng.gauss(tc_mean, self.task_complexity_std)))
@@ -778,7 +869,13 @@ class OCRRLDataset(RLDataset):
             sample = sched.sample_image(self.dataset, rng, image_complexity=ic_item, stratified_by_code=True)
 
             is_single_turn = (not self.enable_tools) or (self.single_turn_prob > 0.0 and rng.random() < self.single_turn_prob)
-            spec = self._task_gen.generate(sample, task_complexity=tc_item, rng=rng, single_turn=is_single_turn)
+            spec = self._task_gen.generate(
+                sample,
+                task_complexity=tc_item,
+                rng=rng,
+                single_turn=is_single_turn,
+                task_type_weights=task_type_weights,
+            )
             effort = (
                 _sample_effort_for_complexity(self.training_efforts, tc_item, rng)
                 if self.training_efforts
@@ -833,20 +930,21 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
     task_complexity_std: float = 0.22
     hard_task_prob: float = 0.20
     curriculum_window: float = 0.25
-    max_turns: int = 5
+    max_turns: int = 9
     enable_tools: bool = True
     single_turn_prob: float = 0.30
     shape_reward: bool = True
     reward_scale: float = 2.0
     min_group_reward_std: float = 0.05
     max_image_side: int = 1600
-    max_tool_calls: int | None = None
+    max_tool_calls: int | None = 8
     eval_batch_size: int = 16
     quality_flags_path: str | None = None
     exclude_sample_ids_path: str | None = None
     eval_transcript_log_path: str | None = None
     gold_only: bool = False
     max_train_lines: int | None = 150
+    adaptive_rebalance: bool = True
 
     async def __call__(self) -> tuple[OCRRLDataset, OCRRLDataset | None]:
         exclude_ids: set[str] | None = None
@@ -886,33 +984,7 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
             if len(filtered) > 0:
                 train_ds_raw = filtered
 
-        train_rl = OCRRLDataset(
-            dataset=train_ds_raw,
-            batch_size=self.batch_size,
-            group_size=self.group_size,
-            num_batches=self.num_batches,
-            seed=self.seed,
-            model_name=self.model_name,
-            renderer_name=self.renderer_name,
-            thinking_effort=self.thinking_effort,
-            training_efforts=self.training_efforts,
-            image_complexity_start=self.image_complexity_start,
-            image_complexity_end=self.image_complexity_end,
-            task_complexity_start=self.task_complexity_start,
-            task_complexity_end=self.task_complexity_end,
-            task_complexity_std=self.task_complexity_std,
-            hard_task_prob=self.hard_task_prob,
-            curriculum_window=self.curriculum_window,
-            max_turns=self.max_turns,
-            enable_tools=self.enable_tools,
-            single_turn_prob=self.single_turn_prob,
-            shape_reward=self.shape_reward,
-            reward_scale=self.reward_scale,
-            min_group_reward_std=self.min_group_reward_std,
-            max_image_side=self.max_image_side,
-            max_tool_calls=self.max_tool_calls,
-        )
-
+        eval_specs: list[TaskSpec] = []
         test_rl: OCRRLDataset | None = None
         if self.eval_manifest_path and Path(self.eval_manifest_path).exists():
             eval_specs = load_eval_manifest(self.eval_manifest_path)
@@ -948,6 +1020,37 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
                 max_tool_calls=self.max_tool_calls,
                 frozen_specs=eval_specs,
                 transcript_log_path=self.eval_transcript_log_path,
+                adaptive_rebalance=False,
             )
+
+        train_rl = OCRRLDataset(
+            dataset=train_ds_raw,
+            batch_size=self.batch_size,
+            group_size=self.group_size,
+            num_batches=self.num_batches,
+            seed=self.seed,
+            model_name=self.model_name,
+            renderer_name=self.renderer_name,
+            thinking_effort=self.thinking_effort,
+            training_efforts=self.training_efforts,
+            image_complexity_start=self.image_complexity_start,
+            image_complexity_end=self.image_complexity_end,
+            task_complexity_start=self.task_complexity_start,
+            task_complexity_end=self.task_complexity_end,
+            task_complexity_std=self.task_complexity_std,
+            hard_task_prob=self.hard_task_prob,
+            curriculum_window=self.curriculum_window,
+            max_turns=self.max_turns,
+            enable_tools=self.enable_tools,
+            single_turn_prob=self.single_turn_prob,
+            shape_reward=self.shape_reward,
+            reward_scale=self.reward_scale,
+            min_group_reward_std=self.min_group_reward_std,
+            max_image_side=self.max_image_side,
+            max_tool_calls=self.max_tool_calls,
+            adaptive_rebalance=self.adaptive_rebalance,
+            eval_transcript_log_path=self.eval_transcript_log_path,
+            eval_size=len(eval_specs),
+        )
 
         return train_rl, test_rl

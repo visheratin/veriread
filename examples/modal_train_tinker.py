@@ -197,8 +197,9 @@ def train_rl(
     batch_size: int = 16,
     group_size: int = 8,
     num_batches: int = 500,
-    max_tokens: int = 32768,
-    max_turns: int = 5,
+    max_tokens: int = 16384,
+    max_turns: int = 9,
+    max_tool_calls: int = 8,
     enable_tools: bool = True,
     single_turn_prob: float = 0.30,
     shape_reward: bool = True,
@@ -219,6 +220,7 @@ def train_rl(
     loss_fn: str = "cispo",
     use_eval_manifest: bool = True,
     use_quality_filter: bool = True,
+    adaptive_rebalance: bool = True,
 ) -> dict:
     """Run multi-turn OCR RL training on Modal CPU using Tinker's GPU training API."""
     sys.path.insert(0, "/opt/ocr_rl_env")
@@ -267,6 +269,7 @@ def train_rl(
         hard_task_prob=hard_task_prob,
         curriculum_window=curriculum_window,
         max_turns=max_turns,
+        max_tool_calls=max_tool_calls,
         enable_tools=enable_tools,
         single_turn_prob=single_turn_prob,
         shape_reward=shape_reward,
@@ -276,6 +279,7 @@ def train_rl(
         exclude_sample_ids_path=exclude_ids_path,
         eval_transcript_log_path=f"{log_path}/eval_transcripts.jsonl",
         gold_only=use_quality_filter,
+        adaptive_rebalance=adaptive_rebalance,
     )
 
     kl_ref = (
@@ -304,6 +308,8 @@ def train_rl(
     print(
         f"[train_rl] Starting Tinker RL run '{run_name}' on {model_name} "
         f"(batch_size={batch_size}, lr={learning_rate}, substeps={num_substeps}, kl={kl_penalty_coef}, "
+        f"max_tokens={max_tokens}, max_turns={max_turns}, max_tool_calls={max_tool_calls}, "
+        f"adaptive_rebalance={adaptive_rebalance}, "
         f"shape_r={shape_reward}x{reward_scale}, min_std={min_group_reward_std}, "
         f"save_every={save_every}, eval_every={eval_every}, "
         f"keep_ckpts={max_keep_checkpoints}, quality_flags={quality_flags}, eval={eval_manifest}, "
@@ -513,16 +519,18 @@ def main(
     batch_size: int = 16,
     group_size: int = 8,
     num_batches: int = 500,
-    max_tokens: int = 32768,
+    max_tokens: int = 16384,
     learning_rate: float = 1.5e-4,
     num_substeps: int = 2,
     kl_penalty_coef: float = 0.01,
     lora_rank: int = 32,
-    max_turns: int = 5,
+    max_turns: int = 9,
+    max_tool_calls: int = 8,
     single_turn_prob: float = 0.30,
     thinking_effort: float = 0.9,
     training_efforts: str = "0.25,0.5,0.75,0.9",
     eval_thinking_effort: float = 0.9,
+    adaptive_rebalance: bool = True,
 ) -> None:
     if mode == "sync":
         res = sync_dataset.remote(codes=codes)
@@ -539,6 +547,7 @@ def main(
             num_batches=2,
             max_tokens=max_tokens,
             max_turns=4,
+            max_tool_calls=3,
             single_turn_prob=single_turn_prob,
             save_every=2,
             eval_every=0,
@@ -546,6 +555,7 @@ def main(
             thinking_effort=thinking_effort,
             training_efforts=training_efforts,
             eval_thinking_effort=eval_thinking_effort,
+            adaptive_rebalance=False,
         )
         print("Smoke result:", res)
     elif mode == "train":
@@ -561,10 +571,12 @@ def main(
             kl_penalty_coef=kl_penalty_coef,
             lora_rank=lora_rank,
             max_turns=max_turns,
+            max_tool_calls=max_tool_calls,
             single_turn_prob=single_turn_prob,
             thinking_effort=thinking_effort,
             training_efforts=training_efforts,
             eval_thinking_effort=eval_thinking_effort,
+            adaptive_rebalance=adaptive_rebalance,
         )
         print("Spawned detached Modal train job:", call.object_id)
     elif mode == "sync_and_train":
