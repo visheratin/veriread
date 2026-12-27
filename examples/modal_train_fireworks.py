@@ -236,6 +236,7 @@ def train_fireworks_rl(
         save_final_checkpoint=True,
         init_from_checkpoint=init_from_checkpoint or None,
         step_offset=step_offset,
+        resolved_rows_offset=0 if step_offset > 0 else None,
     )
 
     stop_commit = threading.Event()
