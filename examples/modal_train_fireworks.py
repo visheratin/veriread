@@ -116,6 +116,7 @@ def train_fireworks_rl(
     min_group_size: int = 2,
     max_concurrency_rollout_sample: int = 16,
     max_completion_tokens: int = 10240,
+    eval_max_completion_tokens: int = 16384,
     max_seq_len: int = 65536,
     temperature: float = 1.0,
     lora_rank: int = 32,
@@ -205,7 +206,7 @@ def train_fireworks_rl(
         max_prompt_tokens=max_seq_len,
         shape_reward=shape_reward,
         reward_scale=reward_scale,
-        eval_max_completion_tokens=max_completion_tokens,
+        eval_max_completion_tokens=eval_max_completion_tokens,
         eval_transcript_log_path=str(log_dir / "eval_transcripts.jsonl"),
     )
 
@@ -439,6 +440,7 @@ def main(
     completions_per_prompt: int = 4,
     max_concurrency: int = 16,
     max_completion_tokens: int = 10240,
+    eval_max_completion_tokens: int = 16384,
     max_turns: int = 9,
     max_tool_calls: int = 8,
     lora_rank: int = 32,
@@ -507,6 +509,7 @@ def main(
             min_group_size=max(2, completions_per_prompt // 2),
             max_concurrency_rollout_sample=max_concurrency,
             max_completion_tokens=max_completion_tokens,
+            eval_max_completion_tokens=eval_max_completion_tokens,
             max_turns=max_turns,
             max_tool_calls=max_tool_calls,
             lora_rank=lora_rank,
