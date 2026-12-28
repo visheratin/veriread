@@ -411,7 +411,7 @@ async def _run_single_item_fireworks(
     max_image_side: int,
     temperature: float,
 ) -> dict[str, Any]:
-    from training.utils.multimodal import build_multimodal_completions_prompt_token_ids
+    from training.utils.rl.rollout.renderer import build_multimodal_completions_prompt_token_ids
     from veriread.adapters.fireworks_adapter import (
         _extract_text,
         _extract_tool_calls,
@@ -597,13 +597,13 @@ def run_external_eval(
         print(f"[ext-eval] Tinker sampling client ready (model={mname}, ckpt={checkpoint or 'BASE'})", flush=True)
     elif backend == "fireworks":
         from fireworks.training.sdk import FiretitanServiceClient
-        from training.utils.renderers import get_renderer
-        from training.utils.supervised import load_tokenizer
+        from training.utils.supervised import build_renderer, load_tokenizer
 
         mname = model_name or "accounts/fireworks/models/inkling-2-small"
         summary["model_name"] = mname
-        fw_tokenizer = load_tokenizer("thinkingmachines/Inkling-2-Small", None, base_model=mname)
-        fw_renderer = get_renderer("inkling2", fw_tokenizer)
+        tok_id = "thinkingmachines/Inkling-2-Small"
+        fw_tokenizer = load_tokenizer(tok_id, None, base_model=mname)
+        fw_renderer = build_renderer(fw_tokenizer, tok_id, "inkling2", base_model=mname)
         svc = FiretitanServiceClient(
             api_key=fw_api_key,
             base_url="https://api.fireworks.ai/training/v1/serverless",
