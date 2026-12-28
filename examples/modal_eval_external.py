@@ -403,6 +403,7 @@ async def _run_single_item_fireworks(
     *,
     sampler_client: Any,
     renderer: Any,
+    tokenizer: Any,
     enable_tools: bool,
     max_turns: int,
     max_tool_calls: int,
@@ -410,6 +411,7 @@ async def _run_single_item_fireworks(
     max_image_side: int,
     temperature: float,
 ) -> dict[str, Any]:
+    from training.utils.multimodal import build_multimodal_completions_prompt_token_ids
     from veriread.adapters.fireworks_adapter import (
         _extract_text,
         _extract_tool_calls,
@@ -422,7 +424,7 @@ async def _run_single_item_fireworks(
         if enable_tools
         else "You are a precise OCR and visual document analysis engine. Follow the user's instructions and output format strictly."
     )
-    if enable_tools:
+    if enable_tools and hasattr(renderer, "create_conversation_prefix_with_tools"):
         prefix = list(renderer.create_conversation_prefix_with_tools(_fireworks_tool_specs(), sys_prompt))
     else:
         prefix = [{"role": "system", "content": sys_prompt}]
@@ -438,27 +440,42 @@ async def _run_single_item_fireworks(
             {
                 "role": "user",
                 "content": [
-                    {"type": "image_url", "image_url": {"url": init_url}},
+                    {"type": "image", "image": init_url},
                     {"type": "text", "text": prompt_text},
                 ],
             }
         ]
-        stop_ids = renderer.get_stop_token_ids()
+        stop_ids = renderer.get_stop_sequences()
+        stop_strings = [
+            tokenizer.decode([s], skip_special_tokens=False) if isinstance(s, int) else str(s)
+            for s in stop_ids
+        ]
         tool_calls_used = 0
         turns_used = 0
         final_answer = ""
 
         for turn in range(1, (max_turns if enable_tools else 1) + 1):
             turns_used = turn
-            rendered = renderer.build_generation_prompt(messages)
-            resp = await sampler_client.sample_async(
-                prompt_tokens=rendered.tokens,
-                images=rendered.images,
+            model_input = renderer.build_generation_prompt(messages)
+            prompt_ids, images = build_multimodal_completions_prompt_token_ids(
+                messages, model_input, tokenizer, renderer=renderer
+            )
+            completions = await sampler_client.sample_with_prompt_tokens(
+                prompt_ids,
+                n=1,
+                stop=stop_strings,
+                images=images,
+                logprobs=False,
+                return_token_ids=True,
                 max_tokens=max_tokens,
                 temperature=temperature,
-                stop_token_ids=stop_ids,
             )
-            out_tokens = resp.tokens
+            if not completions:
+                break
+            comp = completions[0]
+            out_tokens = [int(t) for t in comp.full_tokens][int(comp.prompt_len):]
+            if not out_tokens:
+                break
             parsed_msg, _ = renderer.parse_response(out_tokens)
             messages.append(parsed_msg)
 
@@ -470,7 +487,7 @@ async def _run_single_item_fireworks(
                     tool_calls_used += 1
                     parts: list[dict[str, Any]] = [{"type": "text", "text": res.message}]
                     if res.ok:
-                        parts.append({"type": "image_url", "image_url": {"url": _pil_to_data_url(ex._current, max_image_side)}})
+                        parts.append({"type": "image", "image": _pil_to_data_url(ex._current, max_image_side)})
                     tmsg: dict[str, Any] = {"role": "tool", "name": tc.name, "content": parts}
                     if tc.call_id:
                         tmsg["tool_call_id"] = tc.call_id
@@ -561,6 +578,8 @@ def run_external_eval(
     fw_sampler = None
     fw_renderer = None
     fw_session_name = None
+    fw_sampling_client = None
+    fw_tokenizer = None
     fw_api_key = os.environ.get("FIREWORKS_API_KEY", "")
 
     if backend == "tinker":
@@ -577,27 +596,32 @@ def run_external_eval(
             tinker_client = sc.create_sampling_client(base_model=mname)
         print(f"[ext-eval] Tinker sampling client ready (model={mname}, ckpt={checkpoint or 'BASE'})", flush=True)
     elif backend == "fireworks":
-        from fireworks.training.sdk import ServiceClient
+        from fireworks.training.sdk import FiretitanServiceClient
         from training.utils.renderers import get_renderer
-        from transformers import AutoTokenizer
+        from training.utils.supervised import load_tokenizer
 
         mname = model_name or "accounts/fireworks/models/inkling-2-small"
         summary["model_name"] = mname
-        tok = AutoTokenizer.from_pretrained("thinkingmachines/Inkling-2-Small", trust_remote_code=True)
-        fw_renderer = get_renderer("inkling2", tok)
-        svc = ServiceClient(api_key=fw_api_key)
+        fw_tokenizer = load_tokenizer("thinkingmachines/Inkling-2-Small", None, base_model=mname)
+        fw_renderer = get_renderer("inkling2", fw_tokenizer)
+        svc = FiretitanServiceClient(
+            api_key=fw_api_key,
+            base_url="https://api.fireworks.ai/training/v1/serverless",
+        )
         tc = svc.create_lora_training_client(
             base_model=mname,
             rank=32,
-            alpha=32,
             training_tier=training_tier,
         )
-        fw_session_name = getattr(tc, "session_name", None)
+        fw_session_name = svc.training_session_name
         if checkpoint:
             tc.load_state_with_optimizer(checkpoint).result()
-            fw_sampler = tc.save_weights_and_get_sampling_client("ext-eval")
+            snap_name = "ext-eval-ckpt"
         else:
-            fw_sampler = tc.save_weights_and_get_sampling_client("init")
+            snap_name = "ext-eval-base"
+        snapshot = tc.save_weights_for_sampler(snap_name).result().path
+        fw_sampling_client = svc.create_sampling_client(model_path=snapshot, tokenizer=fw_tokenizer)
+        fw_sampler = fw_sampling_client.deployment_sampler
         print(f"[ext-eval] Fireworks sampling client ready (model={mname}, ckpt={checkpoint or 'BASE'}, session={fw_session_name})", flush=True)
     else:
         raise ValueError(f"Unsupported backend {backend!r}; expected 'tinker' or 'fireworks'")
@@ -621,6 +645,7 @@ def run_external_eval(
             prompt,
             sampler_client=fw_sampler,
             renderer=fw_renderer,
+            tokenizer=fw_tokenizer,
             enable_tools=enable_tools,
             max_turns=max_turns,
             max_tool_calls=max_tool_calls,
@@ -851,6 +876,11 @@ def run_external_eval(
         runs_vol.commit()
         return summary
     finally:
+        if fw_sampling_client is not None:
+            try:
+                fw_sampling_client.close()
+            except Exception:
+                pass
         _delete_fw_session(fw_api_key, fw_session_name)
 
 
