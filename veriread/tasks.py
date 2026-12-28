@@ -1388,9 +1388,31 @@ class TaskGenerator:
     def _make_spot_text(
         self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random, split: PromptSplit = "train"
     ) -> TaskSpec:
+        from .schema import Point
+
         lines = [(ln.text.strip(), ln.polygon) for _, _, ln in sample.annotation.all_lines() if ln.text.strip() and ln.polygon]
+        # Build multi-line object/phrase candidates (2-4 lines) so models learn multi-line sign/phrase grounding too
+        multiline_cands: list[tuple[str, list[Point]]] = []
+        for obj in sample.annotation.objects:
+            obj_lns = [ln for ln in obj.lines if (ln.text or "").strip() and ln.polygon]
+            if 2 <= len(obj_lns) <= 4:
+                phrase = " ".join(ln.text.strip() for ln in obj_lns)
+                pts = [pt for ln in obj_lns for pt in (ln.polygon or [])]
+                bb = polygon_to_bbox(pts)
+                if bb and 6 <= len(phrase) <= 90:
+                    poly = [
+                        Point(x=bb[0], y=bb[1]),
+                        Point(x=bb[2], y=bb[1]),
+                        Point(x=bb[2], y=bb[3]),
+                        Point(x=bb[0], y=bb[3]),
+                    ]
+                    multiline_cands.append((phrase, poly))
+
         negative = (tc >= 0.65 and rng.random() < 0.20) or not lines
-        use_poly = tc >= 0.65
+        is_multiline = (not negative) and bool(multiline_cands) and (rng.random() < 0.35)
+        use_poly = (tc >= 0.65) and (not is_multiline)
+        coord_scale: Literal["norm1000", "pixel"] = rng.choice(["norm1000", "pixel"]) if (img_size and tc >= 0.65) else "norm1000"
+
         if negative:
             raw_texts = [t for t, _ in lines]
             full_low = "\n".join(raw_texts).lower()
@@ -1403,6 +1425,9 @@ class TaskGenerator:
                 else None
             ) or _clean_fallback_negative_line(raw_texts, full_low, rng)
             target_ann = OCRAnnotation(objects=[], no_text=True)
+        elif is_multiline:
+            target_str, target_poly = rng.choice(multiline_cands)
+            target_ann = OCRAnnotation(objects=[Text(lines=[TextLine(text=target_str, polygon=target_poly)])])
         else:
             target_str, _ = rng.choice(lines)
             t_low = target_str.strip().lower()
@@ -1413,7 +1438,7 @@ class TaskGenerator:
             text_key="text",
             box_key="polygon" if use_poly else "bbox",
             box_kind="polygon" if use_poly else "bbox",
-            coord_scale="norm1000",
+            coord_scale=coord_scale,
         )
         prompt = f"{pick_prompt(SPOT_TEXT_PROMPTS, rng, split=split, q=target_str)}\n{dspec.prompt_description(img_size, rng=rng, split=split)}"
         return TaskSpec(
@@ -1425,7 +1450,7 @@ class TaskGenerator:
             target_annotation=target_ann,
             target_text=render_target(target_ann, "json_dynamic", img_size, dspec),
             dynamic_spec=dspec,
-            metadata={"query_text": target_str, "is_negative": negative},
+            metadata={"query_text": target_str, "is_negative": negative, "is_multiline_phrase": is_multiline},
         )
 
     def _make_region_ocr(

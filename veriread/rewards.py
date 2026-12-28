@@ -721,13 +721,13 @@ class RewardEngine:
                             used.add(best_j)
                             ious.append(best_v)
                     mean_poly_iou = sum(ious) / max(len(gt_bpolys), len(pr_bpolys))
-                geom_reward = 0.55 * mean_poly_iou + 0.45 * mask_iou
+                geom_reward = 0.75 * mean_poly_iou + 0.25 * mask_iou
             else:
                 gt_polys = [ln.polygon for _, _, ln in gt_lines if ln.polygon]
                 pr_polys = [ln.polygon for _, _, ln in pr_lines if ln.polygon]
                 mask_iou = _raster_mask_iou(gt_polys, pr_polys)
                 mean_poly_iou = (sum(m[2] for m in matches) / denom) if denom > 0 else 0.0
-                geom_reward = 0.55 * mean_poly_iou + 0.45 * mask_iou
+                geom_reward = 0.75 * mean_poly_iou + 0.25 * mask_iou
 
         # Grouping & attributes
         grp_reward = _grouping_f1(matches, gt_lines, pr_lines) if task.output_format in ("json_canonical", "json_blocks") else 0.0
@@ -753,19 +753,21 @@ class RewardEngine:
         # Task-appropriate weighting
         if not pr_lines:
             base_total = 0.0
+        elif task.task_type == "spot_text" and has_geom:
+            base_total = 0.15 * schema_fmt_r + 0.20 * text_reward + 0.65 * geom_reward
         elif task.output_format == "json_canonical":
-            base_total = 0.10 * schema_fmt_r + 0.35 * text_reward + 0.30 * geom_reward + 0.10 * grp_reward + 0.15 * attr_reward
+            base_total = 0.10 * schema_fmt_r + 0.30 * text_reward + 0.35 * geom_reward + 0.10 * grp_reward + 0.15 * attr_reward
         elif task.output_format == "json_schema_strict":
             if has_geom and has_attrs:
                 base_total = 0.20 * schema_fmt_r + 0.35 * text_reward + 0.35 * geom_reward + 0.10 * attr_reward
             elif has_geom:
-                base_total = 0.20 * schema_fmt_r + 0.40 * text_reward + 0.40 * geom_reward
+                base_total = 0.20 * schema_fmt_r + 0.35 * text_reward + 0.45 * geom_reward
             else:
                 base_total = 0.20 * schema_fmt_r + 0.80 * text_reward
         elif has_geom and has_attrs:
-            base_total = 0.12 * schema_fmt_r + 0.43 * text_reward + 0.35 * geom_reward + 0.10 * attr_reward
+            base_total = 0.12 * schema_fmt_r + 0.40 * text_reward + 0.38 * geom_reward + 0.10 * attr_reward
         elif has_geom:
-            base_total = 0.15 * schema_fmt_r + 0.45 * text_reward + 0.40 * geom_reward
+            base_total = 0.15 * schema_fmt_r + 0.40 * text_reward + 0.45 * geom_reward
         elif has_attrs:
             base_total = 0.15 * schema_fmt_r + 0.70 * text_reward + 0.15 * attr_reward
         else:
@@ -951,7 +953,7 @@ class RewardEngine:
 
                     # Smooth joint provenance score: rewards both answer accuracy and localization
                     # while giving extra synergy when both are strong (no hard cliff)
-                    r = 0.50 * ans_r + 0.35 * geom_r + 0.15 * math.sqrt(max(0.0, ans_r * geom_r))
+                    r = 0.45 * ans_r + 0.35 * geom_r + 0.20 * math.sqrt(max(0.0, ans_r * geom_r))
                     extra_det = {"answer_score": round(ans_r, 3), "evidence_iou": round(geom_r, 3)}
                 else:
                     fmt_r = 0.0

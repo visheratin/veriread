@@ -816,7 +816,7 @@ def test_second_round_audit_invariants(tmp_path: Path):
     thin_s = OCRSample("A24__thin", "A24", img_p, thin_ann, {"id": "thin", "code": "A24", "width": 800, "height": 600}, score_image_complexity(thin_ann, code="A24"))
     sp_thin = gen.generate(thin_s, task_complexity=0.5, rng=random.Random(0), forced_task_type="spot_text")
     rb_thin = eng.score(sp_thin, sp_thin.target_text or "")
-    assert rb_thin.details["mask_iou"] >= 0.99 and rb_thin.total >= 0.99
+    assert rb_thin.details["mask_iou"] >= 0.99 and rb_thin.total >= 0.98
 
     # 7. NaN / Inf tool coordinates and angles are rejected with ok=False
     ex = VisualToolExecutor(img_p)
@@ -1107,4 +1107,28 @@ def test_json_pixels_format_and_resize_sync(tmp_path: Path):
         for s in range(30)
     }
     assert "json_pixels" in fmts
+
+
+def test_multiline_spot_text_and_tight_grounding_reward(tmp_path: Path):
+    """spot_text generates multi-line phrase union boxes + pixel/norm1000 variety and weights IoU strongly."""
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator()
+
+    specs = [gen.generate(sample, 0.70, random.Random(s), forced_task_type="spot_text") for s in range(40)]
+    multiline_specs = [sp for sp in specs if sp.metadata.get("is_multiline_phrase")]
+    scales = {sp.dynamic_spec.coord_scale for sp in specs if sp.dynamic_spec}
+    assert len(multiline_specs) >= 3, "Expected multi-line phrase grounding tasks"
+    assert scales == {"norm1000", "pixel"}, f"Expected both norm1000 and pixel in spot_text, got {scales}"
+
+    # Verify perfect multi-line target scores ~1.0, while right text + terrible box gets low reward (65% geom weight)
+    sp = multiline_specs[0]
+    eng = RewardEngine()
+    rb_good = eng.score(sp, sp.target_text or "")
+    assert rb_good.total >= 0.98, rb_good.to_dict()
+
+    bad_pred = json.dumps({"matches": [{"text": sp.metadata["query_text"], "bbox": [0, 0, 10, 10]}]})
+    rb_bad = eng.score(sp, bad_pred)
+    assert rb_bad.total <= 0.45, f"Expected low reward for bad box even with exact text, got {rb_bad.to_dict()}"
+
 
