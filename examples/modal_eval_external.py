@@ -72,17 +72,21 @@ image = (
         "numpy",
         "pandas",
         "tqdm",
+        "lxml",
+        "lynxteds",
+        "rapidfuzz",
+        "jellyfish",
+        "nltk",
+        "sympy",
+        "pymupdf",
+        "rdkit",
+        "jieba",
         "editdistance",
         "python-Levenshtein",
-        "distance",
         "apted",
-        "lxml",
         "zss",
-        "nltk",
-        "jieba",
         "shapely",
         "Polygon3",
-        "ipdb",
         "openai>=1.30.0",
         "fireworks-ai[training]>=1.2.43",
         "tinker",
@@ -180,24 +184,44 @@ def extract_mcq_letter(text: str, options: dict[str, str] | None = None) -> str:
 
 
 def normalize_ocrbench_v2_record(row: dict[str, Any], predict: str) -> dict[str, Any]:
-    """Build a record compatible with official `MultimodalOCR/OCRBench_v2/eval_scripts/eval.py`."""
-    rec: dict[str, Any] = {
-        "id": int(row["id"]) if row.get("id") is not None else 0,
-        "dataset_name": str(row.get("dataset_name") or ""),
-        "type": str(row.get("type") or ""),
+    """Build a record compatible with official `MultimodalOCR/OCRBench_v2_2/eval_scripts/eval.py`."""
+    ans = row.get("answer")
+    if ans is None:
+        ans = row.get("answers")
+    if isinstance(ans, str):
+        # Some HF exports store JSON-encoded list strings
+        s = ans.strip()
+        if s.startswith("[") and s.endswith("]"):
+            try:
+                parsed = json.loads(s)
+                if isinstance(parsed, list):
+                    ans = parsed
+            except Exception:
+                pass
+    if not isinstance(ans, list):
+        ans = [str(ans or "")]
+
+    def _clean_sentinel(val: Any, sentinel: str) -> Any:
+        if val is None:
+            return sentinel
+        if isinstance(val, str) and val.strip() in ("", "None", "null", "nan"):
+            return sentinel
+        return val
+
+    idx_val = row.get("index") if row.get("index") is not None else row.get("id", 0)
+    cat_val = row.get("category") or row.get("type") or ""
+    return {
+        "index": str(idx_val),
+        "image_path": str(row.get("image_path") or ""),
         "question": str(row.get("question") or ""),
-        "answers": row.get("answers") if isinstance(row.get("answers"), list) else [str(row.get("answers") or "")],
+        "answer": ans,
+        "category": str(cat_val),
+        "eval": _clean_sentinel(row.get("eval"), "without eval"),
+        "bbox": _clean_sentinel(row.get("bbox"), "without bbox"),
+        "content": _clean_sentinel(row.get("content"), "without content"),
+        "split": str(row.get("split") or "public"),
         "predict": str(predict or ""),
     }
-    # Official eval.py raises ValueError if "eval" key is present with value "None" or None.
-    ev = row.get("eval")
-    if ev is not None and str(ev).strip() not in ("", "None", "null", "nan"):
-        rec["eval"] = str(ev).strip()
-    for opt_k in ("bbox", "bbox_list", "content"):
-        v = row.get(opt_k)
-        if v is not None and str(v).strip() not in ("", "None", "null"):
-            rec[opt_k] = v
-    return rec
 
 
 def stratified_sample_indices(
@@ -504,6 +528,9 @@ def run_external_eval(
     ocrbench_max_samples: int = 240,
     hrbench_splits: str = "4k,8k",
     hrbench_cycles: int = 1,
+    llm_judge_base_url: str = "",
+    llm_judge_model: str = "Qwen3.5-9B",
+    llm_judge_api_key: str = "",
     seed: int = 42,
 ) -> dict[str, Any]:
     """Run OCRBench v2 / v2.2 and/or HR-Bench OCR on a Tinker or Fireworks model/checkpoint."""
@@ -692,14 +719,15 @@ def run_external_eval(
             runs_vol.commit()
 
         # ------------------------------------------------------------------
-        # 2. OCRBench v2 / v2.2 (ling99/OCRBench_v2 + official eval_scripts)
+        # 2. OCRBench v2.2 (ling99/OCRBench_v2_2 + official OCRBench_v2_2 eval_scripts)
         # ------------------------------------------------------------------
-        if benchmark in ("ocrbench_v2", "both"):
-            print(f"[ext-eval] Loading ling99/OCRBench_v2 (lang={ocrbench_lang}, max_samples={ocrbench_max_samples})...", flush=True)
-            ds = load_dataset("ling99/OCRBench_v2", split="test")
+        if benchmark in ("ocrbench_v2", "ocrbench_v2_2", "both"):
+            print(f"[ext-eval] Loading ling99/OCRBench_v2_2 (lang={ocrbench_lang}, max_samples={ocrbench_max_samples})...", flush=True)
+            ds = load_dataset("ling99/OCRBench_v2_2", split="train")
+            cat_col = "category" if "category" in ds.column_names else "type"
             filtered_idxs: list[int] = []
             filtered_types: list[str] = []
-            for i, t in enumerate(ds["type"]):
+            for i, t in enumerate(ds[cat_col]):
                 ts = str(t or "")
                 if ocrbench_lang == "en" and not ts.endswith(" en"):
                     continue
@@ -710,64 +738,59 @@ def run_external_eval(
 
             chosen_rel = stratified_sample_indices(filtered_types, ocrbench_max_samples, seed=seed)
             chosen_idxs = [filtered_idxs[i] for i in chosen_rel]
-            print(f"[ext-eval] OCRBench v2: evaluating {len(chosen_idxs)} / {len(filtered_idxs)} tasks", flush=True)
+            print(f"[ext-eval] OCRBench v2.2: evaluating {len(chosen_idxs)} / {len(filtered_idxs)} tasks", flush=True)
 
             sub_rows = [ds[i] for i in chosen_idxs]
             batch_inputs = [(r["image"].convert("RGB"), str(r["question"])) for r in sub_rows]
             outs = asyncio.run(_run_batch(batch_inputs))
 
             pred_records = [normalize_ocrbench_v2_record(r, o["answer"]) for r, o in zip(sub_rows, outs)]
-            pred_path = out_dir / "ocrbench_v2_preds.json"
-            scored_path = out_dir / "ocrbench_v2_scored.json"
+            pred_path = out_dir / "ocrbench_v2_2_preds.json"
+            scored_path = out_dir / "ocrbench_v2_2_scored.json"
+            summary_json_path = out_dir / "ocrbench_v2_2_summary.json"
             pred_path.write_text(json.dumps(pred_records, ensure_ascii=False, indent=2), encoding="utf-8")
 
-            # Score using official Yuliang-Liu/MultimodalOCR OCRBench_v2 eval.py + get_score.py
-            eval_dir = "/opt/MultimodalOCR/OCRBench_v2/eval_scripts"
-            subprocess.run(
-                [sys.executable, f"{eval_dir}/eval.py", "--input_path", str(pred_path), "--output_path", str(scored_path)],
-                cwd=eval_dir,
-                check=True,
-            )
+            # Score using official Yuliang-Liu/MultimodalOCR OCRBench_v2_2 eval_scripts
+            v22_dir = "/opt/MultimodalOCR/OCRBench_v2_2"
+            eval_env = dict(os.environ)
+            eval_cmd = [
+                sys.executable, "-B", f"{v22_dir}/eval_scripts/eval.py",
+                "--input_path", str(pred_path),
+                "--output_path", str(scored_path),
+                "--workers", "8",
+            ]
+            if llm_judge_base_url:
+                eval_env["LLM_JUDGE_BASE_URL"] = llm_judge_base_url
+                eval_env["LLM_JUDGE_MODEL"] = llm_judge_model
+                eval_env["LLM_JUDGE_API_KEY"] = llm_judge_api_key or "EMPTY"
+                eval_cmd.extend(["--llm_concurrency", "8"])
+            else:
+                eval_cmd.append("--offline")
+            subprocess.run(eval_cmd, cwd=v22_dir, env=eval_env, check=True)
+
             score_proc = subprocess.run(
-                [sys.executable, f"{eval_dir}/get_score.py", "--json_file", str(scored_path)],
-                cwd=eval_dir,
+                [
+                    sys.executable, "-B", f"{v22_dir}/eval_scripts/get_score.py",
+                    "--json_file", str(scored_path),
+                    "--output_json", str(summary_json_path),
+                    "--weighting", "task",
+                ],
+                cwd=v22_dir,
                 capture_output=True,
                 text=True,
                 check=True,
             )
-            print("[ext-eval] Official OCRBench v2 get_score.py output:\n" + score_proc.stdout, flush=True)
+            print("[ext-eval] Official OCRBench v2.2 get_score.py output:\n" + score_proc.stdout, flush=True)
 
-            scored_items = json.loads(scored_path.read_text(encoding="utf-8"))
-            by_type: dict[str, list[float]] = defaultdict(list)
-            for it in scored_items:
-                if "score" in it and it["score"] is not None:
-                    by_type[str(it["type"])].append(float(it["score"]))
-
-            # Compute the 8 English competencies matching OCRBench v2 / v2.2 leaderboard
-            en_groups = {
-                "Recognition": ("text recognition en", "fine-grained text recognition en", "full-page OCR en"),
-                "Referring": ("text grounding en", "VQA with position en"),
-                "Spotting": ("text spotting en",),
-                "Extraction": ("key information extraction en", "key information mapping en"),
-                "Parsing": ("document parsing en", "chart parsing en", "table parsing en", "formula recognition en"),
-                "Calculation": ("math QA en", "text counting en"),
-                "Understanding": ("document classification en", "cognition VQA en", "diagram QA en"),
-                "Reasoning": ("reasoning VQA en", "science QA en", "APP agent en", "ASCII art classification en"),
-            }
-            en_cols: dict[str, float] = {}
-            for col_name, tnames in en_groups.items():
-                vals = [v for tn in tnames for v in by_type.get(tn, [])]
-                if vals:
-                    en_cols[col_name] = round(100.0 * sum(vals) / len(vals), 2)
-            en_avg = round(sum(en_cols.values()) / max(1, len(en_cols)), 2) if en_cols else 0.0
+            official_summary = json.loads(summary_json_path.read_text(encoding="utf-8")) if summary_json_path.exists() else {}
             mean_tools = round(sum(o.get("tool_calls_used", 0) for o in outs) / max(1, len(outs)), 2)
 
-            summary["ocrbench_v2"] = {
-                "n": len(scored_items),
+            summary["ocrbench_v2_2"] = {
+                "n": len(pred_records),
                 "lang": ocrbench_lang,
-                "en_average": en_avg,
-                "en_columns": en_cols,
-                "per_type": {k: {"n": len(v), "score": round(100.0 * sum(v) / len(v), 2)} for k, v in sorted(by_type.items())},
+                "offline_judge": not bool(llm_judge_base_url),
+                "llm_judge_model": llm_judge_model if llm_judge_base_url else None,
+                "official_summary": official_summary,
                 "mean_tools": mean_tools,
                 "official_stdout": score_proc.stdout,
             }
@@ -798,6 +821,9 @@ def main(
     ocrbench_max_samples: int = 240,
     hrbench_splits: str = "4k,8k",
     hrbench_cycles: int = 1,
+    llm_judge_base_url: str = "",
+    llm_judge_model: str = "Qwen3.5-9B",
+    llm_judge_api_key: str = "",
     seed: int = 42,
 ) -> None:
     res = run_external_eval.remote(
@@ -818,6 +844,9 @@ def main(
         ocrbench_max_samples=ocrbench_max_samples,
         hrbench_splits=hrbench_splits,
         hrbench_cycles=hrbench_cycles,
+        llm_judge_base_url=llm_judge_base_url,
+        llm_judge_model=llm_judge_model,
+        llm_judge_api_key=llm_judge_api_key,
         seed=seed,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
