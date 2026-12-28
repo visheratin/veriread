@@ -825,8 +825,9 @@ def main(
     llm_judge_model: str = "Qwen3.5-9B",
     llm_judge_api_key: str = "",
     seed: int = 42,
+    detach: bool = False,
 ) -> None:
-    res = run_external_eval.remote(
+    kwargs = dict(
         benchmark=benchmark,
         eval_name=eval_name,
         backend=backend,
@@ -849,4 +850,9 @@ def main(
         llm_judge_api_key=llm_judge_api_key,
         seed=seed,
     )
+    if detach:
+        call = run_external_eval.spawn(**kwargs)
+        print(f"Spawned detached external eval: {call.object_id}", flush=True)
+        return
+    res = run_external_eval.remote(**kwargs)
     print(json.dumps(res, indent=2, ensure_ascii=False))
