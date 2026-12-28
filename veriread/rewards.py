@@ -660,7 +660,7 @@ class RewardEngine:
         page_sim = _text_sim(gt_page, pr_page)
 
         # Line-level matching
-        use_bbox_only = (
+        use_bbox_only = task.output_format == "json_pixels" or (
             task.output_format in ("json_dynamic", "json_schema_strict")
             and task.dynamic_spec is not None
             and task.dynamic_spec.box_kind == "bbox"
@@ -678,7 +678,7 @@ class RewardEngine:
             text_reward = 0.55 * ut_score + 0.45 * text_reward
 
         # Geometry reward
-        has_geom = task.output_format in ("json_canonical", "json_blocks") or (
+        has_geom = task.output_format in ("json_canonical", "json_blocks", "json_pixels") or (
             task.output_format in ("json_dynamic", "json_schema_strict")
             and task.dynamic_spec is not None
             and task.dynamic_spec.box_key is not None

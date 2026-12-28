@@ -1121,6 +1121,23 @@ FORMAT_JSON_BLOCKS_PROMPTS = [
     'Deliver ONLY JSON `{{"blocks": [{{"type": "...", "text": "...", "bbox": [x0, y0, x1, y1]}}]}}`, normalizing bbox integers to [0, 1000].',
 ]
 
+FORMAT_JSON_PIXELS_PROMPTS = [
+    # Train (10) — Inkling 2 native 1:1 physical-pixel grounded OCR format
+    'The image is {w}x{h} pixels. Return ONLY valid JSON: `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` in reading order, where `bbox` uses integer pixel coordinates (x in 0..{w}, y in 0..{h}).',
+    'Image dimensions: {w}x{h} px. Output strictly valid JSON matching `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` in reading order with pixel-coordinate boxes (x in [0, {w}], y in [0, {h}]).',
+    'Given this {w}x{h} pixel image, format your entire reply as valid JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` with integer pixel bounding boxes (0..{w} horizontally, 0..{h} vertically).',
+    'Image size is {w}x{h} pixels. Respond ONLY with pure JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` in natural reading order, using absolute integer pixel coordinates (x in 0..{w}, y in 0..{h}).',
+    'For this {w}x{h} image, emit ONLY valid JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` where each `bbox` is in native pixel coordinates [x0, y0, x1, y1] (x: 0..{w}, y: 0..{h}).',
+    'Image resolution: {w}x{h} pixels. Provide ONLY valid JSON of the form `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` in reading order using integer pixel coordinates (0..{w}, 0..{h}).',
+    'The input image measures {w}x{h} pixels. Return pure JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` with integer pixel bboxes (x in [0, {w}], y in [0, {h}]) and no extra commentary.',
+    'This image is {w}x{h} px. Serialize every text line in reading order as valid JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` with exact pixel coordinates (x in 0..{w}, y in 0..{h}).',
+    'Working in native {w}x{h} pixel space, return ONLY valid JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` in reading order (integer pixel boxes, x in 0..{w}, y in 0..{h}).',
+    'Image size: {w}x{h}. Give ONLY valid JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` ordered by reading sequence, with absolute integer pixel coordinates (x in [0, {w}], y in [0, {h}]).',
+    # Eval-only (2)
+    'This image has resolution {w}x{h} pixels. Encode all readable text lines strictly as valid JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` using integer pixel coordinates (x in 0..{w}, y in 0..{h}).',
+    'In the native {w}x{h} pixel frame, deliver ONLY valid JSON `{{"items": [{{"text": "...", "bbox": [x0, y0, x1, y1]}}]}}` in reading order with absolute pixel bboxes (x in [0, {w}], y in [0, {h}]).',
+]
+
 _CANONICAL_SCHEMA_BODY = (
     '`{{"objects": [{{"type": "paragraph"|"heading"|"list_item"|"table_cell"|"caption"|"sign"|"label"|"code"|"formula"|"kv_pair"|null, '
     '"language": "BCP-47"|null, "script": "ISO-15924"|null, "description": "..."|null, '

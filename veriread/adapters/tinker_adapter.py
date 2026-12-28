@@ -31,7 +31,7 @@ from ..curriculum import CurriculumScheduler
 from ..dataset import OCRDataset
 from ..env import load_eval_manifest
 from ..rewards import RewardEngine
-from ..tasks import TaskGenerator, TaskSpec
+from ..tasks import TaskGenerator, TaskSpec, sync_task_pixel_size
 from ..tools import TOOL_SCHEMAS, TOOL_SYSTEM_PROMPT, ToolCall, VisualToolExecutor, parse_tool_calls
 
 # Optional Tinker Cookbook imports: gracefully fall back to lightweight base classes when
@@ -371,6 +371,7 @@ class OCRMessageEnv(MessageEnv):
 
         ex = await asyncio.to_thread(self._ensure_executor)
         init_img = _resize_pil(ex.orig_image, self.max_image_side)
+        self.task = sync_task_pixel_size(self.task, init_img.size)
         user_msg: dict[str, Any] = {
             "role": "user",
             "content": [

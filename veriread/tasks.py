@@ -15,6 +15,7 @@ from .prompts import (
     FORMAT_JSON_BLOCKS_PROMPTS,
     FORMAT_JSON_CANONICAL_PROMPTS,
     FORMAT_JSON_LINES_PROMPTS,
+    FORMAT_JSON_PIXELS_PROMPTS,
     FORMAT_MARKDOWN_PROMPTS,
     FORMAT_PLAIN_TEXT_PROMPTS,
     FORMAT_XML_PROMPTS,
@@ -456,11 +457,61 @@ def _format_instruction(
         return pick_prompt(FORMAT_JSON_LINES_PROMPTS, r, split=split)
     if fmt == "json_blocks":
         return pick_prompt(FORMAT_JSON_BLOCKS_PROMPTS, r, split=split)
+    if fmt == "json_pixels":
+        w, h = img_size if img_size else (1000, 1000)
+        return pick_prompt(FORMAT_JSON_PIXELS_PROMPTS, r, split=split, w=w, h=h)
     if fmt == "json_dynamic" and dspec:
         return dspec.prompt_description(img_size, rng=r, split=split)
     if fmt == "json_canonical":
         return pick_prompt(FORMAT_JSON_CANONICAL_PROMPTS, r, split=split)
     return "Return ONLY the concise final answer."
+
+
+def sync_task_pixel_size(task: TaskSpec, sent_size: tuple[int, int]) -> TaskSpec:
+    """
+    Keep pixel-coordinate tasks aligned with the actual resized image dimensions sent to the VLM.
+
+    Inkling 2 and other native-pixel VLMs measure 1:1 physical pixels on the input image tensor
+    they receive. When an adapter downscales an image (e.g. `max_image_side=1600`), this helper
+    updates `task.image_size`, the WxH bounds in `task.prompt`, and `task.json_schema` (if any)
+    so prompting and reward unscaling both use `sent_size`.
+    """
+    uses_pixels = task.output_format == "json_pixels" or (
+        task.dynamic_spec is not None and task.dynamic_spec.coord_scale == "pixel"
+    )
+    if not uses_pixels or not sent_size:
+        return task
+    w1, h1 = int(sent_size[0]), int(sent_size[1])
+    if task.image_size is not None and tuple(task.image_size) == (w1, h1):
+        return task
+
+    from dataclasses import replace
+
+    new_prompt = task.prompt
+    if task.image_size is not None:
+        w0, h0 = int(task.image_size[0]), int(task.image_size[1])
+        replacements = [
+            (f"{w0}x{h0}", f"{w1}x{h1}"),
+            (f"0..{w0}", f"0..{w1}"),
+            (f"0..{h0}", f"0..{h1}"),
+            (f"[0, {w0}]", f"[0, {w1}]"),
+            (f"[0, {h0}]", f"[0, {h1}]"),
+            (f"0–{w0}", f"0–{w1}"),
+            (f"0–{h0}", f"0–{h1}"),
+        ]
+        for old, new in replacements:
+            new_prompt = new_prompt.replace(old, new)
+
+    new_schema = task.json_schema
+    if new_schema is not None and task.dynamic_spec is not None:
+        new_schema = task.dynamic_spec.to_json_schema((w1, h1))
+
+    return replace(
+        task,
+        image_size=(w1, h1),
+        prompt=new_prompt,
+        json_schema=new_schema,
+    )
 
 
 class TaskGenerator:
@@ -1472,7 +1523,7 @@ class TaskGenerator:
         elif tc < 0.60:
             fmt = rng.choice(["markdown", "xml_tagged", "plain_text"])
         else:
-            fmt = rng.choice(["markdown", "json_blocks", "json_dynamic"])
+            fmt = rng.choice(["markdown", "json_pixels", "json_blocks", "json_dynamic"])
         dspec = sample_dynamic_schema(rng, tc) if fmt in ("json_dynamic", "json_schema_strict") else None
         prompt = f"{pick_prompt(FULL_OCR_PROMPTS, rng, split=split)}\n{_format_instruction(fmt, img_size, dspec, rng, split)}"
         return TaskSpec(
@@ -1500,9 +1551,9 @@ class TaskGenerator:
         if forced_fmt:
             fmt = forced_fmt
         elif tc >= 0.80:
-            fmt = "json_canonical"
+            fmt = rng.choice(["json_canonical", "json_pixels"])
         else:
-            fmt = rng.choice(["json_dynamic", "json_blocks", "json_canonical"])
+            fmt = rng.choice(["json_pixels", "json_dynamic", "json_blocks", "json_canonical"])
         dspec = sample_dynamic_schema(rng, max(tc, 0.65)) if fmt in ("json_dynamic", "json_schema_strict") else None
         prompt = f"{pick_prompt(GROUNDED_OCR_PROMPTS, rng, split=split)}\n{_format_instruction(fmt, img_size, dspec, rng, split)}"
         return TaskSpec(

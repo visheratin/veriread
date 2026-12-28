@@ -16,6 +16,7 @@ OutputFormat = Literal[
     "xml_tagged",
     "json_lines",
     "json_blocks",
+    "json_pixels",
     "json_dynamic",
     "json_schema_strict",
     "json_canonical",
@@ -146,7 +147,7 @@ def sample_dynamic_schema(rng: random.Random, task_complexity: float) -> Dynamic
     include_box = task_complexity >= 0.45
     box_kind: Literal["bbox", "polygon"] = "polygon" if (task_complexity >= 0.72 and rng.random() < 0.65) else "bbox"
     box_key = (rng.choice(["polygon", "quad", "poly"]) if box_kind == "polygon" else rng.choice(["bbox", "box", "rect"])) if include_box else None
-    coord_scale: CoordScale = rng.choice(["norm1000", "norm100", "pixel"] if task_complexity >= 0.65 else ["norm1000", "norm100"])
+    coord_scale: CoordScale = rng.choice(["norm1000", "norm100", "pixel"] if task_complexity >= 0.45 else ["norm1000", "norm100"])
 
     pool = ["type", "language", "script", "colors"]
     k = 0 if task_complexity < 0.55 else (1 if task_complexity < 0.75 else rng.randint(2, 3))
@@ -267,6 +268,17 @@ def render_target(
                 rec["bbox"] = _scale_bbox(bb, "norm1000", img_size)
             blocks.append(rec)
         return json.dumps({"blocks": blocks}, ensure_ascii=False)
+
+    if fmt == "json_pixels":
+        items = []
+        for _, _, ln in ann.all_lines(include_illegible_empty=False):
+            rec_px: dict[str, Any] = {"text": ln.text}
+            if ln.polygon:
+                bb = polygon_to_bbox(ln.polygon)
+                if bb:
+                    rec_px["bbox"] = _scale_bbox(bb, "pixel", img_size)
+            items.append(rec_px)
+        return json.dumps({"items": items}, ensure_ascii=False)
 
     if fmt in ("json_dynamic", "json_schema_strict"):
         spec = dynamic_spec or DynamicSchemaSpec()
@@ -583,6 +595,23 @@ def parse_prediction_to_annotation(
                     objs.append(Text(type=btype if btype in {
                         "paragraph", "heading", "list_item", "table_cell", "caption", "sign", "label", "code", "formula", "kv_pair"
                     } else None, lines=lns))
+            return OCRAnnotation(objects=objs, no_text=(len(objs) == 0)), True, ""
+        except Exception as e:
+            return None, False, str(e)
+
+    if fmt == "json_pixels":
+        try:
+            d = parse_json_lenient(s)
+            if not isinstance(d, dict) or not isinstance(d.get("items"), list):
+                return None, False, 'Expected {"items": [...]}'
+            objs = []
+            for it in d["items"]:
+                if not isinstance(it, dict) or "text" not in it:
+                    return None, False, 'Missing required key "text"'
+                bb = it.get("bbox")
+                poly = _bbox_or_poly_to_points(bb, "pixel", W, H) if bb is not None else None
+                ln = TextLine(text=str(it["text"]), polygon=poly)
+                objs.append(Text(lines=[ln]))
             return OCRAnnotation(objects=objs, no_text=(len(objs) == 0)), True, ""
         except Exception as e:
             return None, False, str(e)

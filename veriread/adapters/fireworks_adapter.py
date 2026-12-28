@@ -27,14 +27,14 @@ from PIL import Image
 from veriread.dataset import OCRDataset
 from veriread.env import load_eval_manifest
 from veriread.rewards import RewardBreakdown, RewardEngine
-from veriread.tasks import NegativeLinePool, TaskGenerator, TaskSpec
+from veriread.tasks import NegativeLinePool, TaskGenerator, TaskSpec, sync_task_pixel_size
 from veriread.tools import TOOL_SCHEMAS, TOOL_SYSTEM_PROMPT, ToolCall, VisualToolExecutor, parse_tool_calls
 
 logger = logging.getLogger(__name__)
 _TRANSCRIPT_LOCK = threading.Lock()
 
 
-def _pil_to_png_data_url(im: Image.Image, max_side: int = 1600) -> str:
+def _pil_to_png_data_url_with_size(im: Image.Image, max_side: int = 1600) -> tuple[str, tuple[int, int]]:
     work = im.convert("RGB")
     if max(work.size) > max_side:
         work = work.copy()
@@ -42,7 +42,12 @@ def _pil_to_png_data_url(im: Image.Image, max_side: int = 1600) -> str:
     buf = io.BytesIO()
     work.save(buf, format="PNG")
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-    return f"data:image/png;base64,{b64}"
+    return f"data:image/png;base64,{b64}", work.size
+
+
+def _pil_to_png_data_url(im: Image.Image, max_side: int = 1600) -> str:
+    url, _ = _pil_to_png_data_url_with_size(im, max_side=max_side)
+    return url
 
 
 def _fireworks_tool_specs() -> list[dict[str, Any]]:
@@ -526,9 +531,10 @@ def make_veriread_rollout_fn(
         executor = await asyncio.to_thread(
             VisualToolExecutor, task.image_path, image_transform=task.image_transform
         )
-        init_img_url = await asyncio.to_thread(
-            _pil_to_png_data_url, executor.orig_image, cfg.max_image_side
+        init_img_url, sent_size = await asyncio.to_thread(
+            _pil_to_png_data_url_with_size, executor.orig_image, cfg.max_image_side
         )
+        task = sync_task_pixel_size(task, sent_size)
         messages.append(
             {
                 "role": "user",

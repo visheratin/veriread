@@ -1048,3 +1048,63 @@ def test_adaptive_task_sampler_rebalancing(tmp_path):
     # Empirical check: hard+high buckets dominate over low bucket after rebalancing
     buckets = [complexity_bucket(sampler.resolve_row(s)[0].task_complexity) for s in slots]
     assert buckets.count("hard") + buckets.count("high") > buckets.count("low") * 3
+
+
+def test_json_pixels_format_and_resize_sync(tmp_path: Path):
+    """Inkling 2 native json_pixels format renders, parses, scores 1.0, holds out eval phrasings, and syncs on resize."""
+    from veriread.tasks import sync_task_pixel_size
+
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("B15__hard_1")
+    gen = TaskGenerator()
+
+    # 1. Forced json_pixels generation + perfect target round-trip -> score ~1.0
+    spec = gen.generate(
+        sample,
+        task_complexity=0.85,
+        rng=random.Random(11),
+        forced_task_type="grounded_ocr",
+        forced_format="json_pixels",
+        prompt_split="train",
+    )
+    assert spec.output_format == "json_pixels"
+    assert spec.image_size is not None
+    w0, h0 = spec.image_size
+    assert f"{w0}x{h0}" in spec.prompt
+    assert spec.target_text is not None
+    parsed = json.loads(spec.target_text)
+    assert "items" in parsed and len(parsed["items"]) >= 1
+    assert "bbox" in parsed["items"][0] and len(parsed["items"][0]["bbox"]) == 4
+
+    rb = RewardEngine().score(spec, spec.target_text)
+    assert rb.total >= 0.98, rb.to_dict()
+    assert rb.geometry_reward >= 0.95, rb.to_dict()
+
+    # 2. Eval-only holdout phrasings are disjoint from train phrasings
+    train_prompts = {
+        gen.generate(sample, 0.85, random.Random(s), forced_task_type="grounded_ocr", forced_format="json_pixels", prompt_split="train").prompt
+        for s in range(40)
+    }
+    eval_prompts = {
+        gen.generate(sample, 0.85, random.Random(s), forced_task_type="grounded_ocr", forced_format="json_pixels", prompt_split="eval").prompt
+        for s in range(20)
+    }
+    assert train_prompts.isdisjoint(eval_prompts)
+
+    # 3. sync_task_pixel_size updates prompt dimensions & image_size when resized (e.g. -> 1067x1600)
+    synced = sync_task_pixel_size(spec, (1067, 1600))
+    assert synced.image_size == (1067, 1600)
+    assert "1067x1600" in synced.prompt
+    assert f"{w0}x{h0}" not in synced.prompt
+    # Rendering target at the synced size must score ~1.0 against the synced task
+    synced_target = render_target(sample.annotation, "json_pixels", (1067, 1600))
+    rb_sync = RewardEngine().score(synced, synced_target)
+    assert rb_sync.total >= 0.98, rb_sync.to_dict()
+
+    # 4. Natural training sampling includes json_pixels in grounded_ocr
+    fmts = {
+        gen.generate(sample, 0.85, random.Random(s), forced_task_type="grounded_ocr").output_format
+        for s in range(30)
+    }
+    assert "json_pixels" in fmts
+
