@@ -1,0 +1,823 @@
+"""
+Modal CPU evaluator for external OCR & high-resolution VLM benchmarks:
+  1. **OCRBench v2 / v2.2** (`ling99/OCRBench_v2` + official `Yuliang-Liu/MultimodalOCR` eval scripts)
+     - Reports all 8 English competencies (Recognition, Referring, Spotting, Extraction,
+       Parsing, Calculation, Understanding, Reasoning) + Average, and 5 Chinese competencies.
+  2. **HR-Bench OCR** (`DreamMr/HR-Bench`, 4K & 8K splits)
+     - Evaluates the OCR subset of Fine-grained Single-instance Perception (FSP) on 4K & 8K images,
+       both single-turn and multi-turn with VeriRead's `VisualToolExecutor` (`crop_zoom`, etc.).
+
+Supports:
+  - `--backend tinker` (Inkling-2-Mini base or any `tinker://...` sampler checkpoint)
+  - `--backend fireworks` (Inkling-2-Small base or any Fireworks RL checkpoint)
+  - `--backend openai` (any OpenAI-compatible VLM endpoint)
+
+Usage:
+    # Quick stratified OCRBench v2 (EN, 240 tasks) + HR-Bench OCR (4K) on Tinker Mini Base vs RL:
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run veriread/examples/modal_eval_external.py \
+        --benchmark both --backend tinker --eval-name mini-base-tools --ocrbench-max-samples 240
+
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run veriread/examples/modal_eval_external.py \
+        --benchmark both --backend tinker --eval-name mini-rl-tools \
+        --checkpoint "tinker://.../sampler_weights/000050" --ocrbench-max-samples 240
+
+    # Fireworks Inkling-2-Small checkpoint:
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run veriread/examples/modal_eval_external.py \
+        --benchmark both --backend fireworks --eval-name small-s75-tools \
+        --checkpoint "visheratin/run-.../vr-fw-state-step-75" --ocrbench-max-samples 240
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import modal
+
+APP_NAME = "veriread-external-eval"
+FW_SECRET_NAME = "ocr-rl-fireworks-secret"
+TINKER_SECRET_NAME = "ocr-rl-tinker-secrets"
+DATA_VOLUME_NAME = "ocr-rl-data"
+RUNS_VOLUME_NAME = "ocr-rl-runs"
+
+_LOCAL_PKG_DIR = Path(__file__).resolve().parents[1]
+
+app = modal.App(APP_NAME)
+data_vol = modal.Volume.from_name(DATA_VOLUME_NAME, create_if_missing=True)
+runs_vol = modal.Volume.from_name(RUNS_VOLUME_NAME, create_if_missing=True)
+
+image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("git", "libgl1", "libglib2.0-0", "libxml2-dev", "libxslt1-dev")
+    .pip_install(
+        "torch>=2.10.0",
+        extra_index_url="https://download.pytorch.org/whl/cpu",
+    )
+    .pip_install(
+        "datasets>=2.20.0",
+        "pyarrow>=16.0.0",
+        "pillow>=10.0.0",
+        "numpy",
+        "pandas",
+        "tqdm",
+        "editdistance",
+        "python-Levenshtein",
+        "distance",
+        "apted",
+        "lxml",
+        "zss",
+        "nltk",
+        "jieba",
+        "shapely",
+        "Polygon3",
+        "ipdb",
+        "openai>=1.30.0",
+        "fireworks-ai[training]>=1.2.43",
+        "tinker",
+        "tinker-cookbook",
+        "tml-renderers",
+        "transformers>=4.45.0",
+        "huggingface_hub>=0.24.0",
+    )
+    .run_commands(
+        "git clone --depth 1 https://github.com/Yuliang-Liu/MultimodalOCR.git /opt/MultimodalOCR",
+        "git clone --depth 1 https://github.com/fw-ai-external/cookbook.git /opt/fw_cookbook",
+        "python3 -c \"import nltk; nltk.download('punkt', quiet=True); nltk.download('punkt_tab', quiet=True); nltk.download('wordnet', quiet=True)\"",
+    )
+    .env({
+        "PYTHONPATH": "/opt/veriread:/opt/fw_cookbook",
+        "HF_HOME": "/data/hf_cache",
+    })
+    .add_local_dir(str(_LOCAL_PKG_DIR), remote_path="/opt/veriread")
+)
+
+secrets = [
+    modal.Secret.from_name(FW_SECRET_NAME),
+    modal.Secret.from_name(TINKER_SECRET_NAME),
+]
+
+# ---------------------------------------------------------------------------
+# Pure helper utilities (unit-testable offline without Modal/HF)
+# ---------------------------------------------------------------------------
+
+_HRBENCH_OCR_PATTERNS = re.compile(
+    r"\b("
+    r"text|word|words|letter|letters|read|reads|written|write|writes|printed|say|says|saying|"
+    r"sign|signboard|billboard|banner|poster|placard|label|tag|logo|brand|slogan|caption|title|"
+    r"license\s+plate|number\s+plate|plate\s+number|phone\s+number|flight\s+number|room\s+number|"
+    r"street\s+name|road\s+name|shop\s+name|store\s+name|restaurant\s+name|building\s+name|"
+    r"price|cost|date|time\s+shown|clock|code|zipcode|zip\s+code|website|url|email|headline|"
+    r"subtitle|menu|receipt|ticket|invoice|serial|model\s+number|address|inscription|graffiti|"
+    r"spelled|spelling|acronym|abbreviation|initial|initials|digits?|numeral"
+    r")\b",
+    re.IGNORECASE,
+)
+
+
+def is_hrbench_ocr_row(row: dict[str, Any]) -> bool:
+    """Identify OCR questions in HR-Bench (explicit category match or FSP OCR question pattern)."""
+    cat = str(row.get("category") or "").strip().lower()
+    if "ocr" in cat:
+        return True
+    # HR-Bench FSP ("single") includes attribute recognition, OCR, and visual prompting.
+    if cat in ("single", "fsp", ""):
+        q = str(row.get("question") or "")
+        if _HRBENCH_OCR_PATTERNS.search(q):
+            return True
+    return False
+
+
+def format_hrbench_prompt(row: dict[str, Any]) -> str:
+    """Format an HR-Bench 4-way multiple-choice question cleanly."""
+    q = str(row["question"]).strip()
+    opts = [f"{k}. {row[k]}" for k in ("A", "B", "C", "D") if row.get(k) is not None]
+    return (
+        f"{q}\n\n"
+        + "\n".join(opts)
+        + "\n\nAnswer with ONLY the single option letter (A, B, C, or D)."
+    )
+
+
+def extract_mcq_letter(text: str, options: dict[str, str] | None = None) -> str:
+    """Extract A/B/C/D from a model response robustly."""
+    if not text:
+        return ""
+    s = text.strip()
+    # Strip markdown bold/code fences
+    s_clean = re.sub(r"[`*_\[\]()]", " ", s).strip()
+    # Exact single letter
+    m = re.fullmatch(r"([A-Da-d])\.?", s_clean)
+    if m:
+        return m.group(1).upper()
+    # Common explicit patterns: "Answer: B", "option C", "(D)"
+    for pat in (
+        r"(?:final\s+answer|answer|option|choice)\s*(?:is|:|=)\s*([A-Da-d])\b",
+        r"^\s*([A-Da-d])\s*[\.\):\-]\s",
+        r"\b([A-Da-d])\s*$",
+    ):
+        m = re.search(pat, s_clean, re.IGNORECASE)
+        if m:
+            return m.group(1).upper()
+    # Fallback: match option text verbatim if unique
+    if options:
+        sl = s.lower()
+        hits = [k for k, v in options.items() if v and str(v).strip().lower() in sl]
+        if len(hits) == 1:
+            return hits[0].upper()
+    return ""
+
+
+def normalize_ocrbench_v2_record(row: dict[str, Any], predict: str) -> dict[str, Any]:
+    """Build a record compatible with official `MultimodalOCR/OCRBench_v2/eval_scripts/eval.py`."""
+    rec: dict[str, Any] = {
+        "id": int(row["id"]) if row.get("id") is not None else 0,
+        "dataset_name": str(row.get("dataset_name") or ""),
+        "type": str(row.get("type") or ""),
+        "question": str(row.get("question") or ""),
+        "answers": row.get("answers") if isinstance(row.get("answers"), list) else [str(row.get("answers") or "")],
+        "predict": str(predict or ""),
+    }
+    # Official eval.py raises ValueError if "eval" key is present with value "None" or None.
+    ev = row.get("eval")
+    if ev is not None and str(ev).strip() not in ("", "None", "null", "nan"):
+        rec["eval"] = str(ev).strip()
+    for opt_k in ("bbox", "bbox_list", "content"):
+        v = row.get(opt_k)
+        if v is not None and str(v).strip() not in ("", "None", "null"):
+            rec[opt_k] = v
+    return rec
+
+
+def stratified_sample_indices(
+    types: list[str],
+    max_samples: int,
+    seed: int = 42,
+) -> list[int]:
+    """Deterministically sample up to `max_samples` indices stratified across task types."""
+    if max_samples <= 0 or max_samples >= len(types):
+        return list(range(len(types)))
+    rng = random.Random(seed)
+    by_type: dict[str, list[int]] = defaultdict(list)
+    for i, t in enumerate(types):
+        by_type[t].append(i)
+    for idxs in by_type.values():
+        rng.shuffle(idxs)
+    keys = sorted(by_type.keys())
+    selected: list[int] = []
+    pos = {k: 0 for k in keys}
+    while len(selected) < max_samples:
+        progressed = False
+        for k in keys:
+            if len(selected) >= max_samples:
+                break
+            if pos[k] < len(by_type[k]):
+                selected.append(by_type[k][pos[k]])
+                pos[k] += 1
+                progressed = True
+        if not progressed:
+            break
+    selected.sort()
+    return selected
+
+
+# ---------------------------------------------------------------------------
+# Multi-turn visual-tool + single-turn inference engine
+# ---------------------------------------------------------------------------
+
+def _pil_to_data_url(im: Any, max_side: int = 1600) -> str:
+    from PIL import Image
+
+    work = im.convert("RGB")
+    if max(work.size) > max_side:
+        work = work.copy()
+        work.thumbnail((max_side, max_side), Image.LANCZOS)
+    buf = io.BytesIO()
+    work.save(buf, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def _resize_pil(im: Any, max_side: int = 1600) -> Any:
+    from PIL import Image
+
+    work = im.convert("RGB")
+    if max(work.size) > max_side:
+        work = work.copy()
+        work.thumbnail((max_side, max_side), Image.LANCZOS)
+    return work
+
+
+def _delete_fw_session(api_key: str, session_name: str | None) -> None:
+    if not session_name or not session_name.startswith("accounts/"):
+        return
+    req = urllib.request.Request(
+        f"https://api.fireworks.ai/v1/{session_name}",
+        method="DELETE",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            print(f"[cleanup] DELETE {session_name} -> HTTP {resp.status}", flush=True)
+    except Exception as exc:
+        print(f"[cleanup] DELETE {session_name} failed: {exc}", flush=True)
+
+
+async def _run_single_item_tinker(
+    image_pil: Any,
+    prompt_text: str,
+    *,
+    sampling_client: Any,
+    renderer: Any,
+    enable_tools: bool,
+    max_turns: int,
+    max_tool_calls: int,
+    max_tokens: int,
+    max_image_side: int,
+    temperature: float,
+) -> dict[str, Any]:
+    import tinker
+    from veriread.adapters.tinker_adapter import (
+        _extract_text_content,
+        _extract_tinker_tool_calls,
+        _tinker_tool_specs,
+    )
+    from veriread.tools import TOOL_SYSTEM_PROMPT, VisualToolExecutor
+
+    sys_prompt = (
+        TOOL_SYSTEM_PROMPT
+        if enable_tools
+        else "You are a precise OCR and visual document analysis engine. Follow the user's instructions and output format strictly."
+    )
+    if enable_tools and hasattr(renderer, "create_conversation_prefix_with_tools"):
+        prefix = list(renderer.create_conversation_prefix_with_tools(_tinker_tool_specs(), sys_prompt))
+    else:
+        prefix = [{"role": "system", "content": sys_prompt}]
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp_path = tf.name
+        image_pil.convert("RGB").save(tmp_path, format="PNG")
+
+    try:
+        ex = VisualToolExecutor(tmp_path) if enable_tools else None
+        init_img = _resize_pil(image_pil, max_image_side)
+        messages: list[dict[str, Any]] = prefix + [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image", "image": init_img},
+                    {"type": "text", "text": prompt_text},
+                ],
+            }
+        ]
+        stop_seqs = renderer.get_stop_sequences()
+        tool_calls_used = 0
+        turns_used = 0
+        final_answer = ""
+
+        for turn in range(1, (max_turns if enable_tools else 1) + 1):
+            turns_used = turn
+            model_input = renderer.build_generation_prompt(messages)
+            params = tinker.SamplingParams(
+                max_tokens=max_tokens,
+                temperature=temperature,
+                stop=stop_seqs,
+            )
+            resp = await sampling_client.sample_async(prompt=model_input, num_samples=1, sampling_params=params)
+            seq = resp.sequences[0]
+            parsed_msg, _ = renderer.parse_response(seq.tokens)
+            messages.append(parsed_msg)
+
+            tcs = _extract_tinker_tool_calls(parsed_msg) if enable_tools else []
+            budget_rem = max(0, max_tool_calls - tool_calls_used)
+            if tcs and ex is not None and turn < max_turns and budget_rem > 0:
+                for tc in tcs[: min(3, budget_rem)]:
+                    res = await asyncio.to_thread(ex.execute, tc, turn, False)
+                    tool_calls_used += 1
+                    parts: list[dict[str, Any]] = [{"type": "text", "text": res.message}]
+                    if res.ok:
+                        parts.append({"type": "image", "image": _resize_pil(ex._current, max_image_side)})
+                    tmsg: dict[str, Any] = {"role": "tool", "name": tc.name, "content": parts}
+                    if tc.call_id:
+                        tmsg["tool_call_id"] = tc.call_id
+                    messages.append(tmsg)
+                if turn >= max_turns - 1 or tool_calls_used >= max_tool_calls:
+                    messages.append({
+                        "role": "user",
+                        "content": "FINAL TURN: Tool calls are now disabled. Return ONLY your final answer in the exact requested format.",
+                    })
+                continue
+
+            final_answer = _extract_text_content(parsed_msg)
+            break
+
+        return {
+            "answer": final_answer,
+            "tool_calls_used": tool_calls_used,
+            "turns_used": turns_used,
+        }
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+
+
+async def _run_single_item_fireworks(
+    image_pil: Any,
+    prompt_text: str,
+    *,
+    sampler_client: Any,
+    renderer: Any,
+    enable_tools: bool,
+    max_turns: int,
+    max_tool_calls: int,
+    max_tokens: int,
+    max_image_side: int,
+    temperature: float,
+) -> dict[str, Any]:
+    from veriread.adapters.fireworks_adapter import (
+        _extract_text,
+        _extract_tool_calls,
+        _fireworks_tool_specs,
+    )
+    from veriread.tools import TOOL_SYSTEM_PROMPT, VisualToolExecutor
+
+    sys_prompt = (
+        TOOL_SYSTEM_PROMPT
+        if enable_tools
+        else "You are a precise OCR and visual document analysis engine. Follow the user's instructions and output format strictly."
+    )
+    if enable_tools:
+        prefix = list(renderer.create_conversation_prefix_with_tools(_fireworks_tool_specs(), sys_prompt))
+    else:
+        prefix = [{"role": "system", "content": sys_prompt}]
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp_path = tf.name
+        image_pil.convert("RGB").save(tmp_path, format="PNG")
+
+    try:
+        ex = VisualToolExecutor(tmp_path) if enable_tools else None
+        init_url = _pil_to_data_url(image_pil, max_image_side)
+        messages: list[dict[str, Any]] = prefix + [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": init_url}},
+                    {"type": "text", "text": prompt_text},
+                ],
+            }
+        ]
+        stop_ids = renderer.get_stop_token_ids()
+        tool_calls_used = 0
+        turns_used = 0
+        final_answer = ""
+
+        for turn in range(1, (max_turns if enable_tools else 1) + 1):
+            turns_used = turn
+            rendered = renderer.build_generation_prompt(messages)
+            resp = await sampler_client.sample_async(
+                prompt_tokens=rendered.tokens,
+                images=rendered.images,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                stop_token_ids=stop_ids,
+            )
+            out_tokens = resp.tokens
+            parsed_msg, _ = renderer.parse_response(out_tokens)
+            messages.append(parsed_msg)
+
+            tcs = _extract_tool_calls(parsed_msg) if enable_tools else []
+            budget_rem = max(0, max_tool_calls - tool_calls_used)
+            if tcs and ex is not None and turn < max_turns and budget_rem > 0:
+                for tc in tcs[: min(3, budget_rem)]:
+                    res = await asyncio.to_thread(ex.execute, tc, turn, False)
+                    tool_calls_used += 1
+                    parts: list[dict[str, Any]] = [{"type": "text", "text": res.message}]
+                    if res.ok:
+                        parts.append({"type": "image_url", "image_url": {"url": _pil_to_data_url(ex._current, max_image_side)}})
+                    tmsg: dict[str, Any] = {"role": "tool", "name": tc.name, "content": parts}
+                    if tc.call_id:
+                        tmsg["tool_call_id"] = tc.call_id
+                    messages.append(tmsg)
+                if turn >= max_turns - 1 or tool_calls_used >= max_tool_calls:
+                    messages.append({
+                        "role": "user",
+                        "content": "FINAL TURN: Tool calls are now disabled. Return ONLY your final answer in the exact requested format.",
+                    })
+                continue
+
+            final_answer = _extract_text(parsed_msg)
+            break
+
+        return {
+            "answer": final_answer,
+            "tool_calls_used": tool_calls_used,
+            "turns_used": turns_used,
+        }
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
+# Modal evaluation function
+# ---------------------------------------------------------------------------
+
+@app.function(
+    image=image,
+    cpu=8.0,
+    memory=24576,
+    timeout=43200,
+    volumes={"/data": data_vol, "/runs": runs_vol},
+    secrets=secrets,
+)
+def run_external_eval(
+    benchmark: str = "both",
+    eval_name: str = "external-eval",
+    backend: str = "tinker",
+    model_name: str = "",
+    checkpoint: str = "",
+    training_tier: str = "free",
+    enable_tools: bool = True,
+    max_turns: int = 9,
+    max_tool_calls: int = 8,
+    max_tokens: int = 8192,
+    max_image_side: int = 1600,
+    temperature: float = 0.0,
+    thinking_effort: float = 0.9,
+    concurrency: int = 16,
+    ocrbench_lang: str = "en",
+    ocrbench_max_samples: int = 240,
+    hrbench_splits: str = "4k,8k",
+    hrbench_cycles: int = 1,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run OCRBench v2 / v2.2 and/or HR-Bench OCR on a Tinker or Fireworks model/checkpoint."""
+    for p in ("/opt/veriread", "/opt/fw_cookbook"):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+    from datasets import load_dataset
+    from PIL import Image
+
+    out_dir = Path(f"/runs/external_evals/{eval_name}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary: dict[str, Any] = {
+        "eval_name": eval_name,
+        "benchmark": benchmark,
+        "backend": backend,
+        "model_name": model_name,
+        "checkpoint": checkpoint,
+        "enable_tools": enable_tools,
+        "max_turns": max_turns,
+        "max_tool_calls": max_tool_calls,
+        "max_tokens": max_tokens,
+    }
+
+    # --- Initialize backend client ---
+    tinker_client = None
+    tinker_renderer = None
+    fw_sampler = None
+    fw_renderer = None
+    fw_session_name = None
+    fw_api_key = os.environ.get("FIREWORKS_API_KEY", "")
+
+    if backend == "tinker":
+        import tinker
+        from veriread.adapters.tinker_adapter import build_tinker_renderer
+
+        mname = model_name or "thinkingmachines/Inkling-2-Mini:peft:65536:free"
+        summary["model_name"] = mname
+        tinker_renderer = build_tinker_renderer(mname, thinking_effort=thinking_effort)
+        sc = tinker.ServiceClient()
+        if checkpoint:
+            tinker_client = sc.create_sampling_client(model_path=checkpoint)
+        else:
+            tinker_client = sc.create_sampling_client(base_model=mname)
+        print(f"[ext-eval] Tinker sampling client ready (model={mname}, ckpt={checkpoint or 'BASE'})", flush=True)
+    elif backend == "fireworks":
+        from fireworks.training.sdk import ServiceClient
+        from training.utils.renderers import get_renderer
+        from transformers import AutoTokenizer
+
+        mname = model_name or "accounts/fireworks/models/inkling-2-small"
+        summary["model_name"] = mname
+        tok = AutoTokenizer.from_pretrained("thinkingmachines/Inkling-2-Small", trust_remote_code=True)
+        fw_renderer = get_renderer("inkling2", tok)
+        svc = ServiceClient(api_key=fw_api_key)
+        tc = svc.create_lora_training_client(
+            base_model=mname,
+            rank=32,
+            alpha=32,
+            training_tier=training_tier,
+        )
+        fw_session_name = getattr(tc, "session_name", None)
+        if checkpoint:
+            tc.load_state_with_optimizer(checkpoint).result()
+            fw_sampler = tc.save_weights_and_get_sampling_client("ext-eval")
+        else:
+            fw_sampler = tc.save_weights_and_get_sampling_client("init")
+        print(f"[ext-eval] Fireworks sampling client ready (model={mname}, ckpt={checkpoint or 'BASE'}, session={fw_session_name})", flush=True)
+    else:
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'tinker' or 'fireworks'")
+
+    async def _infer_one(im: Any, prompt: str) -> dict[str, Any]:
+        if backend == "tinker":
+            return await _run_single_item_tinker(
+                im,
+                prompt,
+                sampling_client=tinker_client,
+                renderer=tinker_renderer,
+                enable_tools=enable_tools,
+                max_turns=max_turns,
+                max_tool_calls=max_tool_calls,
+                max_tokens=max_tokens,
+                max_image_side=max_image_side,
+                temperature=temperature,
+            )
+        return await _run_single_item_fireworks(
+            im,
+            prompt,
+            sampler_client=fw_sampler,
+            renderer=fw_renderer,
+            enable_tools=enable_tools,
+            max_turns=max_turns,
+            max_tool_calls=max_tool_calls,
+            max_tokens=max_tokens,
+            max_image_side=max_image_side,
+            temperature=temperature,
+        )
+
+    async def _run_batch(items: list[tuple[Any, str]]) -> list[dict[str, Any]]:
+        sem = asyncio.Semaphore(max(1, concurrency))
+        results: list[dict[str, Any] | None] = [None] * len(items)
+        done = 0
+        t0 = time.time()
+
+        async def _worker(idx: int, im: Any, prompt: str) -> None:
+            nonlocal done
+            async with sem:
+                try:
+                    results[idx] = await _infer_one(im, prompt)
+                except Exception as exc:
+                    results[idx] = {"answer": "", "tool_calls_used": 0, "turns_used": 0, "error": str(exc)}
+                done += 1
+                if done % 25 == 0 or done == len(items):
+                    print(f"[ext-eval] Progress: {done}/{len(items)} ({time.time() - t0:.1f}s)", flush=True)
+
+        await asyncio.gather(*(_worker(i, im, pr) for i, (im, pr) in enumerate(items)))
+        return [r or {"answer": "", "tool_calls_used": 0, "turns_used": 0} for r in results]
+
+    try:
+        # ------------------------------------------------------------------
+        # 1. HR-Bench OCR (4K / 8K)
+        # ------------------------------------------------------------------
+        if benchmark in ("hrbench_ocr", "both"):
+            hr_results: dict[str, Any] = {}
+            for sp_tag in [s.strip() for s in hrbench_splits.split(",") if s.strip()]:
+                split_name = f"hrbench_{sp_tag}"
+                print(f"[ext-eval] Loading DreamMr/HR-Bench split={split_name}...", flush=True)
+                ds = load_dataset("DreamMr/HR-Bench", "hrbench_version_split", split=split_name)
+                ocr_rows: list[dict[str, Any]] = []
+                seen_q: dict[str, int] = defaultdict(int)
+                for row in ds:
+                    if not is_hrbench_ocr_row(row):
+                        continue
+                    q_key = str(row.get("question") or "").strip()
+                    if hrbench_cycles > 0 and seen_q[q_key] >= hrbench_cycles:
+                        continue
+                    seen_q[q_key] += 1
+                    ocr_rows.append(dict(row))
+                print(f"[ext-eval] HR-Bench {sp_tag}: selected {len(ocr_rows)} OCR rows (cycles={hrbench_cycles})", flush=True)
+
+                batch_inputs: list[tuple[Any, str]] = []
+                for r in ocr_rows:
+                    raw_img = r["image"]
+                    if isinstance(raw_img, str):
+                        im = Image.open(io.BytesIO(base64.b64decode(raw_img))).convert("RGB")
+                    else:
+                        im = raw_img.convert("RGB")
+                    batch_inputs.append((im, format_hrbench_prompt(r)))
+
+                outs = asyncio.run(_run_batch(batch_inputs))
+                correct = 0
+                tool_sum = 0
+                recs = []
+                for r, o in zip(ocr_rows, outs):
+                    opts = {k: str(r.get(k) or "") for k in ("A", "B", "C", "D")}
+                    pred_letter = extract_mcq_letter(o["answer"], opts)
+                    gt_letter = str(r.get("answer") or "").strip().upper()
+                    is_ok = (pred_letter == gt_letter) and bool(gt_letter)
+                    correct += int(is_ok)
+                    tool_sum += int(o.get("tool_calls_used", 0))
+                    recs.append({
+                        "index": r.get("index"),
+                        "category": r.get("category"),
+                        "cycle_category": r.get("cycle_category"),
+                        "question": r.get("question"),
+                        "gt": gt_letter,
+                        "pred": pred_letter,
+                        "raw_answer": o["answer"],
+                        "correct": is_ok,
+                        "tool_calls_used": o.get("tool_calls_used", 0),
+                        "error": o.get("error"),
+                    })
+                acc = correct / max(1, len(recs))
+                (out_dir / f"hrbench_ocr_{sp_tag}.jsonl").write_text(
+                    "\n".join(json.dumps(x, ensure_ascii=False) for x in recs) + "\n",
+                    encoding="utf-8",
+                )
+                hr_results[sp_tag] = {
+                    "n": len(recs),
+                    "correct": correct,
+                    "accuracy": round(acc, 4),
+                    "mean_tools": round(tool_sum / max(1, len(recs)), 2),
+                }
+                print(f"[ext-eval] HR-Bench OCR ({sp_tag}): {correct}/{len(recs)} = {acc:.4f} (mean_tools={hr_results[sp_tag]['mean_tools']})", flush=True)
+            summary["hrbench_ocr"] = hr_results
+            runs_vol.commit()
+
+        # ------------------------------------------------------------------
+        # 2. OCRBench v2 / v2.2 (ling99/OCRBench_v2 + official eval_scripts)
+        # ------------------------------------------------------------------
+        if benchmark in ("ocrbench_v2", "both"):
+            print(f"[ext-eval] Loading ling99/OCRBench_v2 (lang={ocrbench_lang}, max_samples={ocrbench_max_samples})...", flush=True)
+            ds = load_dataset("ling99/OCRBench_v2", split="test")
+            filtered_idxs: list[int] = []
+            filtered_types: list[str] = []
+            for i, t in enumerate(ds["type"]):
+                ts = str(t or "")
+                if ocrbench_lang == "en" and not ts.endswith(" en"):
+                    continue
+                if ocrbench_lang == "cn" and not ts.endswith(" cn"):
+                    continue
+                filtered_idxs.append(i)
+                filtered_types.append(ts)
+
+            chosen_rel = stratified_sample_indices(filtered_types, ocrbench_max_samples, seed=seed)
+            chosen_idxs = [filtered_idxs[i] for i in chosen_rel]
+            print(f"[ext-eval] OCRBench v2: evaluating {len(chosen_idxs)} / {len(filtered_idxs)} tasks", flush=True)
+
+            sub_rows = [ds[i] for i in chosen_idxs]
+            batch_inputs = [(r["image"].convert("RGB"), str(r["question"])) for r in sub_rows]
+            outs = asyncio.run(_run_batch(batch_inputs))
+
+            pred_records = [normalize_ocrbench_v2_record(r, o["answer"]) for r, o in zip(sub_rows, outs)]
+            pred_path = out_dir / "ocrbench_v2_preds.json"
+            scored_path = out_dir / "ocrbench_v2_scored.json"
+            pred_path.write_text(json.dumps(pred_records, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            # Score using official Yuliang-Liu/MultimodalOCR OCRBench_v2 eval.py + get_score.py
+            eval_dir = "/opt/MultimodalOCR/OCRBench_v2/eval_scripts"
+            subprocess.run(
+                [sys.executable, f"{eval_dir}/eval.py", "--input_path", str(pred_path), "--output_path", str(scored_path)],
+                cwd=eval_dir,
+                check=True,
+            )
+            score_proc = subprocess.run(
+                [sys.executable, f"{eval_dir}/get_score.py", "--json_file", str(scored_path)],
+                cwd=eval_dir,
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            print("[ext-eval] Official OCRBench v2 get_score.py output:\n" + score_proc.stdout, flush=True)
+
+            scored_items = json.loads(scored_path.read_text(encoding="utf-8"))
+            by_type: dict[str, list[float]] = defaultdict(list)
+            for it in scored_items:
+                if "score" in it and it["score"] is not None:
+                    by_type[str(it["type"])].append(float(it["score"]))
+
+            # Compute the 8 English competencies matching OCRBench v2 / v2.2 leaderboard
+            en_groups = {
+                "Recognition": ("text recognition en", "fine-grained text recognition en", "full-page OCR en"),
+                "Referring": ("text grounding en", "VQA with position en"),
+                "Spotting": ("text spotting en",),
+                "Extraction": ("key information extraction en", "key information mapping en"),
+                "Parsing": ("document parsing en", "chart parsing en", "table parsing en", "formula recognition en"),
+                "Calculation": ("math QA en", "text counting en"),
+                "Understanding": ("document classification en", "cognition VQA en", "diagram QA en"),
+                "Reasoning": ("reasoning VQA en", "science QA en", "APP agent en", "ASCII art classification en"),
+            }
+            en_cols: dict[str, float] = {}
+            for col_name, tnames in en_groups.items():
+                vals = [v for tn in tnames for v in by_type.get(tn, [])]
+                if vals:
+                    en_cols[col_name] = round(100.0 * sum(vals) / len(vals), 2)
+            en_avg = round(sum(en_cols.values()) / max(1, len(en_cols)), 2) if en_cols else 0.0
+            mean_tools = round(sum(o.get("tool_calls_used", 0) for o in outs) / max(1, len(outs)), 2)
+
+            summary["ocrbench_v2"] = {
+                "n": len(scored_items),
+                "lang": ocrbench_lang,
+                "en_average": en_avg,
+                "en_columns": en_cols,
+                "per_type": {k: {"n": len(v), "score": round(100.0 * sum(v) / len(v), 2)} for k, v in sorted(by_type.items())},
+                "mean_tools": mean_tools,
+                "official_stdout": score_proc.stdout,
+            }
+
+        (out_dir / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+        runs_vol.commit()
+        return summary
+    finally:
+        _delete_fw_session(fw_api_key, fw_session_name)
+
+
+@app.local_entrypoint()
+def main(
+    benchmark: str = "both",
+    eval_name: str = "external-eval",
+    backend: str = "tinker",
+    model_name: str = "",
+    checkpoint: str = "",
+    training_tier: str = "free",
+    enable_tools: bool = True,
+    max_turns: int = 9,
+    max_tool_calls: int = 8,
+    max_tokens: int = 8192,
+    temperature: float = 0.0,
+    thinking_effort: float = 0.9,
+    concurrency: int = 16,
+    ocrbench_lang: str = "en",
+    ocrbench_max_samples: int = 240,
+    hrbench_splits: str = "4k,8k",
+    hrbench_cycles: int = 1,
+    seed: int = 42,
+) -> None:
+    res = run_external_eval.remote(
+        benchmark=benchmark,
+        eval_name=eval_name,
+        backend=backend,
+        model_name=model_name,
+        checkpoint=checkpoint,
+        training_tier=training_tier,
+        enable_tools=enable_tools,
+        max_turns=max_turns,
+        max_tool_calls=max_tool_calls,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        thinking_effort=thinking_effort,
+        concurrency=concurrency,
+        ocrbench_lang=ocrbench_lang,
+        ocrbench_max_samples=ocrbench_max_samples,
+        hrbench_splits=hrbench_splits,
+        hrbench_cycles=hrbench_cycles,
+        seed=seed,
+    )
+    print(json.dumps(res, indent=2, ensure_ascii=False))
