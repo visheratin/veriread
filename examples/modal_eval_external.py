@@ -722,13 +722,55 @@ def run_external_eval(
         # 2. OCRBench v2.2 (ling99/OCRBench_v2_2 + official OCRBench_v2_2 eval_scripts)
         # ------------------------------------------------------------------
         if benchmark in ("ocrbench_v2", "ocrbench_v2_2", "both"):
+            import zipfile
+            from huggingface_hub import hf_hub_download
+            from PIL import Image
+
             print(f"[ext-eval] Loading ling99/OCRBench_v2_2 (lang={ocrbench_lang}, max_samples={ocrbench_max_samples})...", flush=True)
-            ds = load_dataset("ling99/OCRBench_v2_2", split="train")
-            cat_col = "category" if "category" in ds.column_names else "type"
+            v22_cache = Path("/tmp/OCRBench_v2_2")
+            marker = v22_cache / ".extracted_ok"
+            if not marker.exists():
+                v22_cache.mkdir(parents=True, exist_ok=True)
+                zip_path = hf_hub_download(
+                    repo_id="ling99/OCRBench_v2_2",
+                    repo_type="dataset",
+                    filename="OCRBench_v2_2.zip",
+                    token=os.environ.get("HF_TOKEN"),
+                )
+                print(f"[ext-eval] Extracting {zip_path} -> {v22_cache}...", flush=True)
+                with zipfile.ZipFile(zip_path, "r") as zf:
+                    zf.extractall(v22_cache)
+                marker.write_text("ok", encoding="utf-8")
+
+            # Locate JSON metadata inside extracted zip, falling back to official MultimodalOCR reference metadata
+            json_cands = sorted(v22_cache.rglob("*.json"))
+            meta_rows: list[dict[str, Any]] = []
+            for jp in json_cands:
+                try:
+                    raw = json.loads(jp.read_text(encoding="utf-8"))
+                    if isinstance(raw, list) and raw and isinstance(raw[0], dict) and "question" in raw[0]:
+                        meta_rows = raw
+                        print(f"[ext-eval] Loaded {len(meta_rows)} metadata rows from {jp}", flush=True)
+                        break
+                except Exception:
+                    continue
+            if not meta_rows:
+                ref_jp = Path("/opt/MultimodalOCR/OCRBench_v2_2/example_pred/Qwen4-35B-A3B.json")
+                raw = json.loads(ref_jp.read_text(encoding="utf-8"))
+                meta_rows = [{k: v for k, v in r.items() if k != "predict"} for r in raw]
+                print(f"[ext-eval] Loaded {len(meta_rows)} metadata rows from official MultimodalOCR reference", flush=True)
+
+            # Find base directory containing EN_part / CN_part images
+            img_base = v22_cache
+            for cand in [v22_cache, v22_cache / "OCRBench_v2_2"]:
+                if (cand / "EN_part").exists() or (cand / "CN_part").exists():
+                    img_base = cand
+                    break
+
             filtered_idxs: list[int] = []
             filtered_types: list[str] = []
-            for i, t in enumerate(ds[cat_col]):
-                ts = str(t or "")
+            for i, row in enumerate(meta_rows):
+                ts = str(row.get("category") or row.get("type") or "")
                 if ocrbench_lang == "en" and not ts.endswith(" en"):
                     continue
                 if ocrbench_lang == "cn" and not ts.endswith(" cn"):
@@ -738,10 +780,20 @@ def run_external_eval(
 
             chosen_rel = stratified_sample_indices(filtered_types, ocrbench_max_samples, seed=seed)
             chosen_idxs = [filtered_idxs[i] for i in chosen_rel]
-            print(f"[ext-eval] OCRBench v2.2: evaluating {len(chosen_idxs)} / {len(filtered_idxs)} tasks", flush=True)
+            print(f"[ext-eval] OCRBench v2.2: evaluating {len(chosen_idxs)} / {len(filtered_idxs)} tasks (img_base={img_base})", flush=True)
 
-            sub_rows = [ds[i] for i in chosen_idxs]
-            batch_inputs = [(r["image"].convert("RGB"), str(r["question"])) for r in sub_rows]
+            sub_rows = [meta_rows[i] for i in chosen_idxs]
+            batch_inputs: list[tuple[Any, str]] = []
+            for r in sub_rows:
+                rel_p = str(r.get("image_path") or "").lstrip("/")
+                im_p = img_base / rel_p
+                if not im_p.exists():
+                    # Try searching one level deeper if zip wrapped inside a subfolder
+                    hits = list(v22_cache.glob(f"*/{rel_p}"))
+                    if hits:
+                        im_p = hits[0]
+                with Image.open(im_p) as pil_im:
+                    batch_inputs.append((pil_im.convert("RGB"), str(r["question"])))
             outs = asyncio.run(_run_batch(batch_inputs))
 
             pred_records = [normalize_ocrbench_v2_record(r, o["answer"]) for r, o in zip(sub_rows, outs)]
