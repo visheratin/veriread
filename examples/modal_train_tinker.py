@@ -191,20 +191,20 @@ def train_rl(
     eval_thinking_effort: float | None = 0.9,
     run_name: str = "ocr-rl-inkling2-mini",
     lora_rank: int = 32,
-    learning_rate: float = 1e-4,
+    learning_rate: float = 5e-5,
     num_substeps: int = 1,
-    kl_penalty_coef: float = 0.01,
-    batch_size: int = 16,
-    group_size: int = 8,
-    num_batches: int = 500,
-    max_tokens: int = 16384,
+    kl_penalty_coef: float = 0.0,
+    batch_size: int = 8,
+    group_size: int = 4,
+    num_batches: int = 1000,
+    max_tokens: int = 10240,
     max_turns: int = 9,
     max_tool_calls: int = 8,
     enable_tools: bool = True,
     single_turn_prob: float = 0.30,
     shape_reward: bool = False,
     reward_scale: float = 1.0,
-    min_group_reward_std: float = 0.025,
+    min_group_reward_std: float = 0.0,
     image_complexity_start: float = 0.35,
     image_complexity_end: float = 0.88,
     task_complexity_start: float = 0.35,
@@ -221,6 +221,7 @@ def train_rl(
     use_eval_manifest: bool = True,
     use_quality_filter: bool = True,
     adaptive_rebalance: bool = True,
+    load_checkpoint_path: str = "",
 ) -> dict:
     """Run multi-turn OCR RL training on Modal CPU using Tinker's GPU training API."""
     sys.path.insert(0, "/opt/ocr_rl_env")
@@ -288,6 +289,33 @@ def train_rl(
         else None
     )
 
+    resolved_ckpt: str | None = load_checkpoint_path.strip() or None
+    if resolved_ckpt and "," in resolved_ckpt:
+        # Comma-separated fallback list: pick the first checkpoint that still exists on Tinker
+        candidates = [c.strip() for c in resolved_ckpt.split(",") if c.strip()]
+        resolved_ckpt = candidates[-1]
+        try:
+            rc = tinker.RestClient()
+            avail: set[str] = set()
+            offset = 0
+            while True:
+                resp = rc.list_user_checkpoints(limit=100, offset=offset).result()
+                for c in getattr(resp, "checkpoints", []):
+                    tp = getattr(c, "tinker_path", None)
+                    if tp:
+                        avail.add(tp)
+                if len(getattr(resp, "checkpoints", [])) < 100:
+                    break
+                offset += 100
+            for cand in candidates:
+                if cand in avail:
+                    resolved_ckpt = cand
+                    break
+            print(f"[train_rl] Checkpoint resolution: requested={candidates} -> selected={resolved_ckpt}", flush=True)
+        except Exception as exc:
+            print(f"[train_rl] Checkpoint probe failed ({exc}); using first candidate {candidates[0]}", flush=True)
+            resolved_ckpt = candidates[0]
+
     cfg = train.Config(
         recipe_name="veriread",
         learning_rate=learning_rate,
@@ -296,6 +324,7 @@ def train_rl(
         kl_reference_config=kl_ref,
         dataset_builder=dataset_builder,
         model_name=model_name,
+        load_checkpoint_path=resolved_ckpt,
         lora_rank=lora_rank,
         max_tokens=max_tokens,
         log_path=log_path,
@@ -306,7 +335,7 @@ def train_rl(
     )
 
     print(
-        f"[train_rl] Starting Tinker RL run '{run_name}' on {model_name} "
+        f"[train_rl] Starting Tinker RL run '{run_name}' on {model_name} (ckpt={resolved_ckpt}) "
         f"(batch_size={batch_size}, lr={learning_rate}, substeps={num_substeps}, kl={kl_penalty_coef}, "
         f"max_tokens={max_tokens}, max_turns={max_turns}, max_tool_calls={max_tool_calls}, "
         f"adaptive_rebalance={adaptive_rebalance}, "
@@ -516,13 +545,13 @@ def main(
     codes: str = "",
     model_name: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free",
     run_name: str = "ocr-rl-inkling2-mini",
-    batch_size: int = 16,
-    group_size: int = 8,
-    num_batches: int = 500,
-    max_tokens: int = 16384,
-    learning_rate: float = 1e-4,
+    batch_size: int = 8,
+    group_size: int = 4,
+    num_batches: int = 1000,
+    max_tokens: int = 10240,
+    learning_rate: float = 5e-5,
     num_substeps: int = 1,
-    kl_penalty_coef: float = 0.01,
+    kl_penalty_coef: float = 0.0,
     lora_rank: int = 32,
     max_turns: int = 9,
     max_tool_calls: int = 8,
@@ -532,6 +561,7 @@ def main(
     training_efforts: str = "0.9",
     eval_thinking_effort: float = 0.9,
     adaptive_rebalance: bool = True,
+    load_checkpoint_path: str = "",
 ) -> None:
     if mode == "sync":
         res = sync_dataset.remote(codes=codes)
@@ -580,6 +610,7 @@ def main(
             training_efforts=training_efforts,
             eval_thinking_effort=eval_thinking_effort,
             adaptive_rebalance=adaptive_rebalance,
+            load_checkpoint_path=load_checkpoint_path,
         )
         print("Spawned detached Modal train job:", call.object_id)
     elif mode == "sync_and_train":
