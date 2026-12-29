@@ -38,9 +38,12 @@ pip install -e ".[hf,dev]"
 ```
 
 Optional extras:
+- `pip install -e ".[openenv]"` — [OpenEnv](https://github.com/meta-pytorch/OpenEnv) HTTP/WebSocket server & client (`veriread_openenv/`)
 - `pip install -e ".[tinker]"` — Tinker + Tinker Cookbook + `tml-renderers` + `chz`
 - `pip install -e ".[trl]"` — Hugging Face TRL adapter
 - `pip install -e ".[dev]"` — `pytest` test suite
+
+See [REPRODUCE.md](REPRODUCE.md) for RL training commands and full OCRBench v2.2 Public transfer results (`+7.51` pts in-domain, `+2.89` pts EN / `+1.45` pts CN OOD on `Inkling-2-Small`).
 
 ---
 

@@ -1132,3 +1132,85 @@ def test_multiline_spot_text_and_tight_grounding_reward(tmp_path: Path):
     assert rb_bad.total <= 0.45, f"Expected low reward for bad box even with exact text, got {rb_bad.to_dict()}"
 
 
+def test_openenv_adapter_end_to_end(tmp_path: Path):
+    """VeriReadOpenEnv supports reset(), multi-turn string & structured tool calls, reward scoring, and client parsing."""
+    from veriread.adapters import (
+        VeriReadAction,
+        VeriReadObservation,
+        VeriReadOpenEnv,
+        VeriReadOpenEnvClient,
+    )
+
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    spec = TaskGenerator(dataset=ds).generate(
+        sample,
+        task_complexity=0.80,
+        rng=random.Random(7),
+        forced_task_type="grounded_ocr",
+        forced_format="json_pixels",
+    )
+
+    env = VeriReadOpenEnv(dataset=ds, max_turns=4, enable_tools=True)
+    obs0 = env.reset(episode_id="ep-openenv-1", task_spec=spec)
+    assert isinstance(obs0, VeriReadObservation)
+    assert obs0.done is False
+    assert obs0.reward is None
+    assert obs0.turn == 0
+    assert obs0.task_id == spec.task_id
+    assert obs0.task_type == "grounded_ocr"
+    assert obs0.output_format == "json_pixels"
+    assert obs0.image_data_url and obs0.image_data_url.startswith("data:image/")
+    assert len(obs0.tools) >= 4
+    assert env.state.episode_id == "ep-openenv-1"
+    assert env.state.step_count == 0
+    assert env.state.done is False
+
+    # Turn 1: structured tool_name + tool_arguments
+    obs1 = env.step(
+        VeriReadAction(
+            tool_name="crop_zoom",
+            tool_arguments={"x0": 50, "y0": 50, "x1": 750, "y1": 500},
+        )
+    )
+    assert obs1.done is False
+    assert obs1.turn == 1
+    assert obs1.tool_calls_used == 1
+    assert obs1.image_data_url and obs1.image_data_url.startswith("data:image/")
+    assert len(obs1.tool_feedback) == 1 and obs1.tool_feedback[0]["ok"] is True
+
+    # Turn 2: raw <tool_call> string
+    obs2 = env.step(
+        VeriReadAction(
+            response='<tool_call>{"name": "grid_overlay", "arguments": {"step": 200}}</tool_call>'
+        )
+    )
+    assert obs2.done is False
+    assert obs2.turn == 2
+    assert obs2.tool_calls_used == 2
+
+    # Turn 3: final answer -> verifiable reward >= 0.90
+    obs3 = env.step(VeriReadAction(response=spec.target_text or ""))
+    assert obs3.done is True
+    assert obs3.truncated is False
+    assert obs3.reward is not None and obs3.reward >= 0.90, obs3.reward_breakdown
+    assert obs3.reward_breakdown is not None
+    assert env.state.done is True
+    assert env.state.step_count == 3
+    assert env.state.tool_calls_used == 2
+
+    # Verify client payload serialization & result/state parsing round-trip
+    client = VeriReadOpenEnvClient(base_url="http://localhost:8000")
+    payload = client._step_payload(
+        VeriReadAction(tool_name="crop_zoom", tool_arguments={"x0": 0, "y0": 0, "x1": 500, "y1": 500})
+    )
+    assert payload["tool_name"] == "crop_zoom"
+    parsed = client._parse_result({"observation": obs3.model_dump(), "reward": obs3.reward, "done": True})
+    assert parsed.done is True
+    assert parsed.reward == obs3.reward
+    assert parsed.observation.task_id == spec.task_id
+    st = client._parse_state(env.state.model_dump())
+    assert st.episode_id == "ep-openenv-1" and st.done is True
+
+
+
