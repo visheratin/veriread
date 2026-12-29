@@ -1014,7 +1014,11 @@ def run_batch_episodes(
     out_path: Path,
     poll_interval: float = 15.0,
 ) -> list[dict[str, Any]]:
-    """Run turn-by-turn synchronized Batch API evaluation (50% off) for OpenAI or Gemini."""
+    """Run turn-by-turn synchronized Batch API evaluation (50% off) for OpenAI or Gemini.
+
+    Memory-efficient: never keeps PIL images or all 305 base64 payloads in RAM simultaneously;
+    replays lightweight tool actions on demand per episode and spools per-episode payloads to disk.
+    """
     _, api_key, wire_model, resolved_provider = _resolve_endpoint(model, provider)
     if resolved_provider not in ("openai", "gemini"):
         raise ValueError(
@@ -1022,8 +1026,12 @@ def run_batch_episodes(
         )
 
     t0 = time.time()
+    slug = model.replace("/", "_").replace(":", "_")
+    state_dir = out_path.parent / f".batch_state_{slug}"
+    state_dir.mkdir(parents=True, exist_ok=True)
+
     active: dict[str, dict[str, Any]] = {}
-    for sp in specs:
+    for idx, sp in enumerate(specs):
         env = MultiTurnOCREnv(
             dataset=OCRDataset([]),
             max_turns=max_turns,
@@ -1031,16 +1039,9 @@ def run_batch_episodes(
             max_image_side=1600,
         )
         obs = env.reset(task_spec=sp)
-        st: dict[str, Any] = {
-            "spec": sp,
-            "env": env,
-            "obs": obs,
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "prev_response_id": None,
-        }
+        payload_file = state_dir / f"{idx:04d}.json"
         if resolved_provider == "openai":
-            st["next_input"] = [
+            init_payload: Any = [
                 {
                     "role": "user",
                     "content": [
@@ -1053,8 +1054,20 @@ def run_batch_episodes(
             parts: list[dict[str, Any]] = [{"text": obs.user_prompt}]
             if obs.image_data_url:
                 parts.append({"inlineData": _data_url_to_inline_data(obs.image_data_url)})
-            st["contents"] = [{"role": "user", "parts": parts}]
-        active[sp.task_id] = st
+            init_payload = [{"role": "user", "parts": parts}]
+        payload_file.write_text(json.dumps(init_payload, ensure_ascii=False), encoding="utf-8")
+        active[sp.task_id] = {
+            "spec": sp,
+            "system_prompt": obs.system_prompt,
+            "payload_file": payload_file,
+            "past_actions": [],
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "prev_response_id": None,
+        }
+        del env, obs, init_payload
+        if (idx + 1) % 50 == 0 or (idx + 1) == len(specs):
+            print(f"  [{model} batch] Prepared {idx+1}/{len(specs)} initial prompts ({time.time()-t0:.1f}s)", flush=True)
 
     completed_records: list[dict[str, Any]] = []
     with out_path.open("a", encoding="utf-8") as fout:
@@ -1072,22 +1085,23 @@ def run_batch_episodes(
                     _build_openai_batch_line(
                         custom_id=tid,
                         model=wire_model,
-                        inp=st["next_input"],
+                        inp=json.loads(st["payload_file"].read_text(encoding="utf-8")),
                         tools=use_tools,
                         reasoning_effort=reasoning_effort,
                         max_tokens=max_tokens,
                         previous_response_id=st["prev_response_id"],
-                        instructions=st["obs"].system_prompt if st["prev_response_id"] is None else None,
+                        instructions=st["system_prompt"] if st["prev_response_id"] is None else None,
                     )
                     for tid, st in active.items()
                 ]
                 resps, errs = _run_openai_batch_turn(api_key, turn_idx, req_lines, poll_interval=poll_interval)
+                del req_lines
             else:
                 req_lines = [
                     _build_gemini_batch_line(
                         key=tid,
-                        contents=st["contents"],
-                        system_prompt=st["obs"].system_prompt,
+                        contents=json.loads(st["payload_file"].read_text(encoding="utf-8")),
+                        system_prompt=st["system_prompt"],
                         tools=use_tools,
                         reasoning_effort=reasoning_effort,
                         max_tokens=max_tokens,
@@ -1097,12 +1111,12 @@ def run_batch_episodes(
                 resps, errs = _run_gemini_batch_turn(
                     api_key, wire_model, turn_idx, req_lines, poll_interval=poll_interval
                 )
+                del req_lines
 
             next_active: dict[str, dict[str, Any]] = {}
             finished_this_turn = 0
             for tid, st in active.items():
                 sp = st["spec"]
-                env: MultiTurnOCREnv = st["env"]
                 if tid in errs or tid not in resps:
                     rec = _finalize_episode_record(
                         spec=sp,
@@ -1124,18 +1138,31 @@ def run_batch_episodes(
                     continue
 
                 resp = resps[tid]
+                model_content: dict[str, Any] | None = None
                 try:
                     if resolved_provider == "openai":
                         st["prev_response_id"] = resp.get("id")
                         content, tool_calls, in_t, out_t = _parse_openai_responses_output(resp)
                     else:
                         content, tool_calls, model_content, in_t, out_t = _parse_gemini_generate_content_output(resp)
-                        st["contents"].append(model_content)
 
                     st["prompt_tokens"] += in_t
                     st["completion_tokens"] += out_t
                     action: str | dict[str, Any] = {"content": content, "tool_calls": tool_calls} if tool_calls else content
+
+                    # Reconstruct env on demand and replay prior tool turns so zero PIL images stay in RAM
+                    env = MultiTurnOCREnv(
+                        dataset=OCRDataset([]),
+                        max_turns=max_turns,
+                        enable_tools=enable_tools,
+                        max_image_side=1600,
+                    )
+                    env.reset(task_spec=sp)
+                    for prev_act in st["past_actions"]:
+                        env.step(prev_act)
                     step_res = env.step(action)
+                    st["past_actions"].append(action)
+                    del env
                 except Exception as exc:
                     rec = _finalize_episode_record(
                         spec=sp,
@@ -1174,6 +1201,10 @@ def run_batch_episodes(
                     fout.flush()
                     completed_records.append(rec)
                     finished_this_turn += 1
+                    try:
+                        st["payload_file"].unlink(missing_ok=True)
+                    except Exception:
+                        pass
                     continue
 
                 next_obs = step_res.observation
@@ -1208,8 +1239,11 @@ def run_batch_episodes(
                             if fb.get("image_data_url"):
                                 ucontent.append({"type": "input_image", "image_url": fb["image_data_url"]})
                         next_items.append({"role": "user", "content": ucontent})
-                    st["next_input"] = next_items
+                    st["payload_file"].write_text(json.dumps(next_items, ensure_ascii=False), encoding="utf-8")
                 else:
+                    contents = json.loads(st["payload_file"].read_text(encoding="utf-8"))
+                    if model_content is not None:
+                        contents.append(model_content)
                     user_parts: list[dict[str, Any]] = []
                     if tool_calls:
                         fb_by_id = {fb.get("call_id"): fb for fb in next_obs.tool_feedback if fb.get("call_id")}
@@ -1234,7 +1268,8 @@ def run_batch_episodes(
                         for fb in next_obs.tool_feedback:
                             if fb.get("image_data_url"):
                                 user_parts.append({"inlineData": _data_url_to_inline_data(fb["image_data_url"])})
-                    st["contents"].append({"role": "user", "parts": user_parts})
+                    contents.append({"role": "user", "parts": user_parts})
+                    st["payload_file"].write_text(json.dumps(contents, ensure_ascii=False), encoding="utf-8")
                 next_active[tid] = st
 
             active = next_active
