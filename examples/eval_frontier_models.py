@@ -64,7 +64,7 @@ def _resolve_endpoint(model: str, provider: str = "auto") -> tuple[str, str, str
     if model.startswith("gemini"):
         return (
             "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
-            os.environ["GEMINI_API_KEY"],
+            os.environ.get("GEMINI_API_KEY_PAID") or os.environ["GEMINI_API_KEY"],
             model,
             "gemini",
         )
