@@ -198,7 +198,7 @@ def normalize_ocrbench_v2_record(row: dict[str, Any], predict: str) -> dict[str,
                     ans = parsed
             except Exception:
                 pass
-    if not isinstance(ans, list):
+    if not isinstance(ans, (list, dict)):
         ans = [str(ans or "")]
 
     def _clean_sentinel(val: Any, sentinel: str) -> Any:
