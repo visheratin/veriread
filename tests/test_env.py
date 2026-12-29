@@ -1213,4 +1213,167 @@ def test_openenv_adapter_end_to_end(tmp_path: Path):
     assert st.episode_id == "ep-openenv-1" and st.done is True
 
 
+def test_frontier_batch_mode_openai_and_gemini(tmp_path: Path, monkeypatch):
+    """Turn-by-turn Batch API runner handles multi-turn tools, Gemini thought signatures, and 50%-off billing."""
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "examples" / "eval_frontier_models.py"
+    spec_mod = importlib.util.spec_from_file_location("eval_frontier_models", script_path)
+    assert spec_mod is not None and spec_mod.loader is not None
+    efm = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(efm)
+
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    task = TaskGenerator(dataset=ds).generate(
+        sample,
+        task_complexity=0.80,
+        rng=random.Random(9),
+        forced_task_type="grounded_ocr",
+        forced_format="json_pixels",
+    )
+
+    # 1. Chunking helper splits lines cleanly under byte cap
+    chunks = efm._chunk_jsonl_lines([b"aaaa\n", b"bbbb\n", b"cccc\n"], max_bytes=10)
+    assert len(chunks) == 2 and b"".join(chunks) == b"aaaa\nbbbb\ncccc\n"
+
+    # 2. OpenAI Responses Batch: Turn 0 tool call -> Turn 1 final answer with previous_response_id
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.delenv("OPENAI_API_KEY_EVAL", raising=False)
+    seen_openai: list[list[dict]] = []
+
+    def fake_openai_batch(api_key, turn_idx, req_lines, poll_interval, max_chunk_mb=150):
+        seen_openai.append(req_lines)
+        cid = req_lines[0]["custom_id"]
+        if turn_idx == 0:
+            return (
+                {
+                    cid: {
+                        "id": "resp_turn0",
+                        "usage": {"input_tokens": 1000, "output_tokens": 200},
+                        "output": [
+                            {
+                                "type": "function_call",
+                                "call_id": "call_oai_1",
+                                "name": "crop_zoom",
+                                "arguments": json.dumps({"x0": 50, "y0": 50, "x1": 750, "y1": 500}),
+                            }
+                        ],
+                    }
+                },
+                {},
+            )
+        return (
+            {
+                cid: {
+                    "id": "resp_turn1",
+                    "usage": {"input_tokens": 1500, "output_tokens": 300},
+                    "output": [
+                        {
+                            "type": "message",
+                            "content": [{"type": "output_text", "text": task.target_text or ""}],
+                        }
+                    ],
+                }
+            },
+            {},
+        )
+
+    monkeypatch.setattr(efm, "_run_openai_batch_turn", fake_openai_batch)
+    oai_out = tmp_path / "openai_batch.jsonl"
+    oai_rows = efm.run_batch_episodes(
+        specs=[task],
+        model="gpt-6.3-astra",
+        provider="auto",
+        reasoning_effort="xhigh",
+        max_turns=4,
+        max_tokens=16384,
+        enable_tools=True,
+        out_path=oai_out,
+        poll_interval=0.01,
+    )
+    assert len(oai_rows) == 1 and oai_rows[0]["error"] is None
+    assert oai_rows[0]["batch_mode"] is True
+    assert oai_rows[0]["turns_used"] == 2 and oai_rows[0]["tool_calls_used"] == 1
+    assert oai_rows[0]["reward_total"] >= 0.90
+    assert seen_openai[1][0]["body"]["previous_response_id"] == "resp_turn0"
+    # Verify 50% batch discount: (2500 * 8 + 500 * 40) / 1e6 * 0.5 = 0.02
+    assert abs(oai_rows[0]["cost_usd"] - 0.02) < 1e-6
+
+    # 3. Gemini Batch: Turn 0 functionCall with thoughtSignature -> Turn 1 preserves signature & scores >= 0.90
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+    seen_gemini: list[list[dict]] = []
+
+    def fake_gemini_batch(api_key, model, turn_idx, req_lines, poll_interval):
+        seen_gemini.append(req_lines)
+        key = req_lines[0]["key"]
+        if turn_idx == 0:
+            return (
+                {
+                    key: {
+                        "usageMetadata": {"promptTokenCount": 1000, "candidatesTokenCount": 100, "thoughtsTokenCount": 400},
+                        "candidates": [
+                            {
+                                "content": {
+                                    "role": "model",
+                                    "parts": [
+                                        {
+                                            "functionCall": {
+                                                "id": "gcall_1",
+                                                "name": "crop_zoom",
+                                                "args": {"x0": 50, "y0": 50, "x1": 750, "y1": 500},
+                                            },
+                                            "thoughtSignature": "opaque_sig_xyz",
+                                        }
+                                    ],
+                                }
+                            }
+                        ],
+                    }
+                },
+                {},
+            )
+        return (
+            {
+                key: {
+                    "usageMetadata": {"promptTokenCount": 2000, "candidatesTokenCount": 200, "thoughtsTokenCount": 300},
+                    "candidates": [
+                        {
+                            "content": {
+                                "role": "model",
+                                "parts": [{"text": task.target_text or ""}],
+                            }
+                        }
+                    ],
+                }
+            },
+            {},
+        )
+
+    monkeypatch.setattr(efm, "_run_gemini_batch_turn", fake_gemini_batch)
+    gem_out = tmp_path / "gemini_batch.jsonl"
+    gem_rows = efm.run_batch_episodes(
+        specs=[task],
+        model="gemini-4-carbon",
+        provider="auto",
+        reasoning_effort="xhigh",
+        max_turns=4,
+        max_tokens=16384,
+        enable_tools=True,
+        out_path=gem_out,
+        poll_interval=0.01,
+    )
+    assert len(gem_rows) == 1 and gem_rows[0]["error"] is None
+    assert gem_rows[0]["batch_mode"] is True
+    assert gem_rows[0]["turns_used"] == 2 and gem_rows[0]["tool_calls_used"] == 1
+    assert gem_rows[0]["reward_total"] >= 0.90
+    # Verify thoughtSignature was echoed back verbatim on Turn 1
+    turn1_contents = seen_gemini[1][0]["request"]["contents"]
+    assert turn1_contents[1]["parts"][0]["thoughtSignature"] == "opaque_sig_xyz"
+    assert turn1_contents[2]["parts"][0]["functionResponse"]["id"] == "gcall_1"
+    # Verify 50% batch discount including thoughtsTokenCount: (3000 * 4 + 1000 * 20) / 1e6 * 0.5 = 0.016
+    assert abs(gem_rows[0]["cost_usd"] - 0.016) < 1e-6
+
+
+
 
