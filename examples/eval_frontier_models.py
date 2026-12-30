@@ -860,6 +860,22 @@ def _gemini_upload_batch_file(api_key: str, jsonl_bytes: bytes, display_name: st
     return str(f_obj["name"])
 
 
+def _gemini_delete_file(api_key: str, file_name: str) -> None:
+    """Best-effort delete of a Gemini Files API file to avoid hitting the 20 GiB storage quota."""
+    if not file_name:
+        return
+    try:
+        req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/{file_name}",
+            method="DELETE",
+            headers={"x-goog-api-key": api_key},
+        )
+        with urllib.request.urlopen(req, timeout=30):
+            pass
+    except Exception:
+        pass
+
+
 def _run_gemini_batch_turn(
     api_key: str,
     model: str,
@@ -873,10 +889,12 @@ def _run_gemini_batch_turn(
     chunks = _chunk_jsonl_lines(raw_lines, max_chunk_mb * 1024 * 1024)
 
     batch_names: list[str] = []
+    uploaded_files: list[str] = []
     for ci, chunk in enumerate(chunks):
         file_name = _gemini_upload_batch_file(
             api_key, chunk, f"veriread_t{turn_idx}_c{ci}_{uuid.uuid4().hex[:8]}"
         )
+        uploaded_files.append(file_name)
         create_resp, _ = _http_json(
             f"https://generativelanguage.googleapis.com/v1beta/models/{model}:batchGenerateContent",
             method="POST",
@@ -939,6 +957,7 @@ def _run_gemini_batch_turn(
 
     responses: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
+    resp_files_to_clean: list[str] = []
     for bname, meta in final_meta.items():
         resp_file = (
             meta.get("response", {}).get("responsesFile")
@@ -953,6 +972,7 @@ def _run_gemini_batch_turn(
                     errors[k] = f"Gemini batch {bname} failed: {err_msg}"
             continue
 
+        resp_files_to_clean.append(str(resp_file))
         raw_out = _http_bytes(
             f"https://generativelanguage.googleapis.com/download/v1beta/{resp_file}:download?alt=media",
             headers={"x-goog-api-key": api_key},
@@ -970,6 +990,11 @@ def _run_gemini_batch_turn(
                 responses[key] = rec["response"]
             else:
                 errors[key] = f"Unexpected Gemini batch line: {line[:300]}"
+
+    # Clean up uploaded batch inputs & downloaded batch outputs to stay under the 20 GiB Files API quota
+    for fn in uploaded_files + resp_files_to_clean:
+        _gemini_delete_file(api_key, fn)
+
     return responses, errors
 
 
