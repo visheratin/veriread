@@ -866,95 +866,110 @@ def _run_gemini_batch_turn(
     turn_idx: int,
     request_lines: list[dict[str, Any]],
     poll_interval: float,
+    max_chunk_mb: int = 1000,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """Submit a Gemini batchGenerateContent job for one turn, poll until complete, return (responses, errors)."""
-    jsonl_bytes = b"".join((json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8") for r in request_lines)
-    file_name = _gemini_upload_batch_file(api_key, jsonl_bytes, f"veriread_turn{turn_idx}_{uuid.uuid4().hex[:8]}")
+    """Submit Gemini batchGenerateContent job(s) for one turn (auto-chunked under 2GB limit), poll, return (responses, errors)."""
+    raw_lines = [(json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8") for r in request_lines]
+    chunks = _chunk_jsonl_lines(raw_lines, max_chunk_mb * 1024 * 1024)
 
-    create_resp, _ = _http_json(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:batchGenerateContent",
-        method="POST",
-        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-        data=json.dumps({
-            "batch": {
-                "displayName": f"veriread-{model}-turn{turn_idx}",
-                "inputConfig": {"fileName": file_name},
-            }
-        }).encode("utf-8"),
-    )
-    batch_name = str(create_resp["name"])
-    print(
-        f"  [gemini-batch] turn={turn_idx} n={len(request_lines)} size={len(jsonl_bytes)/1e6:.1f}MB "
-        f"job={batch_name}",
-        flush=True,
-    )
-
-    t0 = time.time()
-    meta: dict[str, Any] = create_resp
-    while True:
-        meta, _ = _http_json(
-            f"https://generativelanguage.googleapis.com/v1beta/{batch_name}",
-            headers={"x-goog-api-key": api_key},
+    batch_names: list[str] = []
+    for ci, chunk in enumerate(chunks):
+        file_name = _gemini_upload_batch_file(
+            api_key, chunk, f"veriread_t{turn_idx}_c{ci}_{uuid.uuid4().hex[:8]}"
         )
-        state = str(
-            meta.get("metadata", {}).get("state")
-            or meta.get("state")
-            or ("JOB_STATE_SUCCEEDED" if meta.get("done") else "JOB_STATE_RUNNING")
+        create_resp, _ = _http_json(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:batchGenerateContent",
+            method="POST",
+            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+            data=json.dumps({
+                "batch": {
+                    "displayName": f"veriread-{model}-turn{turn_idx}-c{ci}",
+                    "inputConfig": {"fileName": file_name},
+                }
+            }).encode("utf-8"),
         )
-        stats = meta.get("metadata", {}).get("batchStats") or meta.get("batchStats") or {}
-        if meta.get("done") or state in (
-            "JOB_STATE_SUCCEEDED",
-            "JOB_STATE_FAILED",
-            "JOB_STATE_CANCELLED",
-            "JOB_STATE_EXPIRED",
-            "BATCH_STATE_SUCCEEDED",
-            "BATCH_STATE_FAILED",
-            "BATCH_STATE_CANCELLED",
-            "BATCH_STATE_EXPIRED",
-        ):
-            print(
-                f"  [gemini-batch] turn={turn_idx} {batch_name} -> {state} "
-                f"(stats={stats}, {time.time()-t0:.0f}s)",
-                flush=True,
-            )
-            break
+        bname = str(create_resp["name"])
+        batch_names.append(bname)
         print(
-            f"  [gemini-batch] turn={turn_idx} {batch_name} state={state} "
-            f"(stats={stats}, {time.time()-t0:.0f}s)",
+            f"  [gemini-batch] turn={turn_idx} chunk={ci+1}/{len(chunks)} "
+            f"size={len(chunk)/1e6:.1f}MB job={bname}",
             flush=True,
         )
-        time.sleep(poll_interval)
+
+    t0 = time.time()
+    pending = set(batch_names)
+    final_meta: dict[str, dict[str, Any]] = {}
+    while pending:
+        for bname in list(pending):
+            meta, _ = _http_json(
+                f"https://generativelanguage.googleapis.com/v1beta/{bname}",
+                headers={"x-goog-api-key": api_key},
+            )
+            state = str(
+                meta.get("metadata", {}).get("state")
+                or meta.get("state")
+                or ("JOB_STATE_SUCCEEDED" if meta.get("done") else "JOB_STATE_RUNNING")
+            )
+            stats = meta.get("metadata", {}).get("batchStats") or meta.get("batchStats") or {}
+            if meta.get("done") or state in (
+                "JOB_STATE_SUCCEEDED",
+                "JOB_STATE_FAILED",
+                "JOB_STATE_CANCELLED",
+                "JOB_STATE_EXPIRED",
+                "BATCH_STATE_SUCCEEDED",
+                "BATCH_STATE_FAILED",
+                "BATCH_STATE_CANCELLED",
+                "BATCH_STATE_EXPIRED",
+            ):
+                final_meta[bname] = meta
+                pending.remove(bname)
+                print(
+                    f"  [gemini-batch] turn={turn_idx} {bname} -> {state} "
+                    f"(stats={stats}, {time.time()-t0:.0f}s)",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"  [gemini-batch] turn={turn_idx} {bname} state={state} "
+                    f"(stats={stats}, {time.time()-t0:.0f}s)",
+                    flush=True,
+                )
+        if pending:
+            time.sleep(poll_interval)
 
     responses: dict[str, dict[str, Any]] = {}
     errors: dict[str, str] = {}
-    resp_file = (
-        meta.get("response", {}).get("responsesFile")
-        or meta.get("dest", {}).get("fileName")
-        or meta.get("metadata", {}).get("output", {}).get("responsesFile")
-    )
-    if not resp_file:
-        err_msg = json.dumps(meta.get("error") or meta)[:400]
-        for r in request_lines:
-            errors[str(r["key"])] = f"Gemini batch {batch_name} failed: {err_msg}"
-        return responses, errors
-
-    raw_out = _http_bytes(
-        f"https://generativelanguage.googleapis.com/download/v1beta/{resp_file}:download?alt=media",
-        headers={"x-goog-api-key": api_key},
-    ).decode("utf-8", errors="replace")
-    for line in raw_out.splitlines():
-        if not line.strip():
+    for bname, meta in final_meta.items():
+        resp_file = (
+            meta.get("response", {}).get("responsesFile")
+            or meta.get("dest", {}).get("fileName")
+            or meta.get("metadata", {}).get("output", {}).get("responsesFile")
+        )
+        if not resp_file:
+            err_msg = json.dumps(meta.get("error") or meta)[:400]
+            for r in request_lines:
+                k = str(r["key"])
+                if k not in responses and k not in errors:
+                    errors[k] = f"Gemini batch {bname} failed: {err_msg}"
             continue
-        rec = json.loads(line)
-        key = str(rec.get("key") or "")
-        if rec.get("status") and not rec.get("response"):
-            errors[key] = json.dumps(rec["status"])[:400]
-        elif rec.get("error") and not rec.get("response"):
-            errors[key] = json.dumps(rec["error"])[:400]
-        elif rec.get("response"):
-            responses[key] = rec["response"]
-        else:
-            errors[key] = f"Unexpected Gemini batch line: {line[:300]}"
+
+        raw_out = _http_bytes(
+            f"https://generativelanguage.googleapis.com/download/v1beta/{resp_file}:download?alt=media",
+            headers={"x-goog-api-key": api_key},
+        ).decode("utf-8", errors="replace")
+        for line in raw_out.splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            key = str(rec.get("key") or "")
+            if rec.get("status") and not rec.get("response"):
+                errors[key] = json.dumps(rec["status"])[:400]
+            elif rec.get("error") and not rec.get("response"):
+                errors[key] = json.dumps(rec["error"])[:400]
+            elif rec.get("response"):
+                responses[key] = rec["response"]
+            else:
+                errors[key] = f"Unexpected Gemini batch line: {line[:300]}"
     return responses, errors
 
 
