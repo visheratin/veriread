@@ -985,6 +985,8 @@ def _finalize_episode_record(
     completion_tokens: int,
     elapsed: float,
     batch_discount: float = 1.0,
+    final_answer: str = "",
+    turns: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     info = step_res.info if step_res is not None else {}
     bd = info.get("reward_breakdown") or info.get("breakdown") or {}
@@ -1015,6 +1017,8 @@ def _finalize_episode_record(
         "completion_tokens": completion_tokens,
         "cost_usd": round(cost_usd, 6),
         "elapsed_s": round(elapsed, 2),
+        "final_answer": final_answer,
+        "turns": turns or [],
     }
 
 
@@ -1076,6 +1080,7 @@ def run_batch_episodes(
             "system_prompt": obs.system_prompt,
             "payload_file": payload_file,
             "past_actions": [],
+            "turn_traces": [],
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "prev_response_id": None,
@@ -1145,6 +1150,7 @@ def run_batch_episodes(
                         completion_tokens=st["completion_tokens"],
                         elapsed=time.time() - t0,
                         batch_discount=0.5,
+                        turns=st["turn_traces"],
                     )
                     fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     fout.flush()
@@ -1154,6 +1160,8 @@ def run_batch_episodes(
 
                 resp = resps[tid]
                 model_content: dict[str, Any] | None = None
+                content = ""
+                tool_calls: list[dict[str, Any]] = []
                 try:
                     if resolved_provider == "openai":
                         st["prev_response_id"] = resp.get("id")
@@ -1177,6 +1185,19 @@ def run_batch_episodes(
                         env.step(prev_act)
                     step_res = env.step(action)
                     st["past_actions"].append(action)
+                    fb_compact = [
+                        {"name": fb.get("name"), "ok": fb.get("ok"), "message": fb.get("message")}
+                        for fb in (step_res.observation.tool_feedback if step_res.observation else [])
+                    ]
+                    st["turn_traces"].append({
+                        "turn": turn_idx + 1,
+                        "content": content,
+                        "tool_calls": [
+                            {"name": tc["function"]["name"], "arguments": tc["function"]["arguments"]}
+                            for tc in tool_calls
+                        ],
+                        "tool_feedback": fb_compact,
+                    })
                     del env
                 except Exception as exc:
                     rec = _finalize_episode_record(
@@ -1191,6 +1212,7 @@ def run_batch_episodes(
                         completion_tokens=st["completion_tokens"],
                         elapsed=time.time() - t0,
                         batch_discount=0.5,
+                        turns=st["turn_traces"],
                     )
                     fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     fout.flush()
@@ -1211,6 +1233,8 @@ def run_batch_episodes(
                         completion_tokens=st["completion_tokens"],
                         elapsed=time.time() - t0,
                         batch_discount=0.5,
+                        final_answer=content,
+                        turns=st["turn_traces"],
                     )
                     fout.write(json.dumps(rec, ensure_ascii=False) + "\n")
                     fout.flush()
