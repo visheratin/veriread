@@ -669,7 +669,12 @@ class RewardEngine:
         denom = max(len(gt_lines), len(pr_lines))
         recall_f1 = (2.0 * len(matches) / (len(gt_lines) + len(pr_lines))) if (gt_lines or pr_lines) else 1.0
         matched_text_sim = (sum(m[3] for m in matches) / denom) if denom > 0 else 0.0
-        text_reward = 0.55 * page_sim + 0.45 * matched_text_sim
+        if task.output_format in ("plain_text", "markdown"):
+            # Free-flowing prose formats should not penalize reflowing/unwrapping
+            # soft paragraph line breaks when the full page transcription matches.
+            text_reward = page_sim
+        else:
+            text_reward = 0.55 * page_sim + 0.45 * matched_text_sim
 
         # Unit-test OCR blending (olmOCR-2 style presence/absence/order)
         unit_det: dict[str, Any] = {}

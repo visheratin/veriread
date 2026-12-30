@@ -1375,5 +1375,37 @@ def test_frontier_batch_mode_openai_and_gemini(tmp_path: Path, monkeypatch):
     assert abs(gem_rows[0]["cost_usd"] - 0.016) < 1e-6
 
 
+def test_plain_text_and_markdown_unwrap_invariance(tmp_path: Path):
+    """Reflowing/unwrapping soft line breaks in plain_text/markdown should not be penalized, while structured formats still enforce line-level matching."""
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator(dataset=ds)
+    eng = RewardEngine()
 
+    gt_lines = [ln.text for _, _, ln in sample.annotation.all_lines(include_illegible_empty=False)]
+    assert len(gt_lines) >= 2
+    unwrapped = " ".join(gt_lines)
 
+    for fmt in ("plain_text", "markdown"):
+        spec = gen.generate(
+            sample,
+            task_complexity=0.50,
+            rng=random.Random(19),
+            forced_task_type="full_ocr",
+            forced_format=fmt,
+        )
+        rb = eng.score(spec, unwrapped)
+        assert rb.text_reward >= 0.98, f"{fmt} should be invariant to paragraph unwrapping: {rb.to_dict()}"
+        assert rb.total >= 0.98, rb.to_dict()
+
+    # Structured line format (json_lines) must still penalize merging lines into one
+    spec_json = gen.generate(
+        sample,
+        task_complexity=0.50,
+        rng=random.Random(19),
+        forced_task_type="full_ocr",
+        forced_format="json_lines",
+    )
+    merged_json = json.dumps({"lines": [unwrapped]})
+    rb_json = eng.score(spec_json, merged_json)
+    assert rb_json.text_reward < 0.85, f"json_lines should penalize collapsed lines: {rb_json.to_dict()}"
