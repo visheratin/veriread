@@ -82,14 +82,19 @@ class DynamicSchemaSpec:
             required.append(self.box_key)
             if self.coord_scale == "norm100":
                 num_schema: dict[str, Any] = {"type": "number", "minimum": 0.0, "maximum": 100.0}
+                box_desc = "Coordinates in [0.0, 100.0] image percentages (NOT 0-1000)."
             elif self.coord_scale == "pixel" and img_size:
-                num_schema = {"type": "integer", "minimum": 0, "maximum": max(img_size)}
+                w, h = int(img_size[0]), int(img_size[1])
+                num_schema = {"type": "integer", "minimum": 0, "maximum": max(w, h)}
+                box_desc = f"Pixel coordinates on the {w}x{h} image (x in 0..{w}, y in 0..{h})."
             else:
                 num_schema = {"type": "integer", "minimum": 0, "maximum": 1000}
+                box_desc = "Normalized coordinates in [0, 1000]."
 
             if self.box_kind == "polygon":
                 item_props[self.box_key] = {
                     "type": "array",
+                    "description": box_desc,
                     "minItems": 3,
                     "items": {
                         "type": "array",
@@ -101,6 +106,7 @@ class DynamicSchemaSpec:
             else:
                 item_props[self.box_key] = {
                     "type": "array",
+                    "description": box_desc,
                     "minItems": 4,
                     "maxItems": 4,
                     "items": num_schema,

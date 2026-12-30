@@ -463,7 +463,7 @@ def _format_instruction(
     if fmt == "json_dynamic" and dspec:
         return dspec.prompt_description(img_size, rng=r, split=split)
     if fmt == "json_canonical":
-        return pick_prompt(FORMAT_JSON_CANONICAL_PROMPTS, r, split=split)
+        return pick_prompt(FORMAT_JSON_CANONICAL_PROMPTS, r, split=split) + " (Coordinates must be 0.0–100.0 percentages, NOT 0–1000.)"
     return "Return ONLY the concise final answer."
 
 
@@ -482,13 +482,15 @@ def sync_task_pixel_size(task: TaskSpec, sent_size: tuple[int, int]) -> TaskSpec
     if not uses_pixels or not sent_size:
         return task
     w1, h1 = int(sent_size[0]), int(sent_size[1])
-    if task.image_size is not None and tuple(task.image_size) == (w1, h1):
+    same_size = task.image_size is not None and tuple(task.image_size) == (w1, h1)
+    has_dims_in_prompt = f"{w1}x{h1}" in task.prompt
+    if same_size and has_dims_in_prompt:
         return task
 
     from dataclasses import replace
 
     new_prompt = task.prompt
-    if task.image_size is not None:
+    if task.image_size is not None and not same_size:
         w0, h0 = int(task.image_size[0]), int(task.image_size[1])
         replacements = [
             (f"{w0}x{h0}", f"{w1}x{h1}"),
@@ -501,6 +503,9 @@ def sync_task_pixel_size(task: TaskSpec, sent_size: tuple[int, int]) -> TaskSpec
         ]
         for old, new in replacements:
             new_prompt = new_prompt.replace(old, new)
+
+    if f"{w1}x{h1}" not in new_prompt:
+        new_prompt = f"{new_prompt}\nImage dimensions: {w1}x{h1} pixels (x in 0..{w1}, y in 0..{h1})."
 
     new_schema = task.json_schema
     if new_schema is not None and task.dynamic_spec is not None:
@@ -1371,11 +1376,18 @@ class TaskGenerator:
         dspec = sample_dynamic_schema(rng, max(tc, 0.60))
         schema = dspec.to_json_schema(img_size)
         schema_str = json.dumps(schema, indent=2)
+        prompt = pick_prompt(STRICT_SCHEMA_PROMPTS, rng, split=split, schema_json=schema_str)
+        if dspec.box_key:
+            if dspec.coord_scale == "pixel" and img_size:
+                w, h = int(img_size[0]), int(img_size[1])
+                prompt = f"{prompt}\nImage dimensions: {w}x{h} pixels (x in 0..{w}, y in 0..{h})."
+            elif dspec.coord_scale == "norm100":
+                prompt = f"{prompt}\nCoordinate scale: 0.0–100.0 percentages (NOT 0–1000)."
         return TaskSpec(
             task_id=tid, sample_id=sample.sample_id, code=sample.code,
             image_path=str(sample.image_path), image_size=img_size,
             task_type="strict_schema_ocr", output_format="json_schema_strict",
-            prompt=pick_prompt(STRICT_SCHEMA_PROMPTS, rng, split=split, schema_json=schema_str),
+            prompt=prompt,
             image_complexity=sample.complexity.score, task_complexity=tc,
             target_annotation=sample.annotation,
             target_text=render_target(sample.annotation, "json_schema_strict", img_size, dspec),

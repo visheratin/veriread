@@ -546,6 +546,17 @@ def _compute_grounded_tool_bonus(
                 penalty -= 0.015
         elif rec.name in ("draw_ruler", "grid_overlay", "enhance_view", "mask_region"):
             aux_useful += 1
+            # Encourage coordinate-grid / ruler usage on whole-image grounding tasks (quality-gated)
+            if (
+                rec.name in ("grid_overlay", "draw_ruler")
+                and aux_useful == 1
+                and task.task_type in ("grounded_ocr", "strict_schema_ocr")
+                and (
+                    task.output_format in ("json_canonical", "json_blocks", "json_pixels")
+                    or (task.dynamic_spec is not None and task.dynamic_spec.box_key is not None)
+                )
+            ):
+                raw_credit += 0.015
 
     # Gentle step-efficiency penalty for ungrounded/unnecessary calls beyond 1
     useful_calls = grounded_hits + (1 if fixed_orientation else 0) + aux_useful

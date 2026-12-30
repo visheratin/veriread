@@ -1409,3 +1409,40 @@ def test_plain_text_and_markdown_unwrap_invariance(tmp_path: Path):
     merged_json = json.dumps({"lines": [unwrapped]})
     rb_json = eng.score(spec_json, merged_json)
     assert rb_json.text_reward < 0.85, f"json_lines should penalize collapsed lines: {rb_json.to_dict()}"
+
+
+def test_grounding_scale_clarity_and_grid_credit(tmp_path: Path):
+    """Pixel strict_schema_ocr & sync_task_pixel_size always state WxH; norm100 clarifies NOT 0-1000; grid_overlay earns quality-gated credit on grounded_ocr."""
+    from dataclasses import replace
+    from veriread.tasks import sync_task_pixel_size
+    from veriread.tools import ToolCallRecord
+
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    gen = TaskGenerator(dataset=ds)
+
+    # 1. json_canonical explicitly clarifies 0.0-100.0 (NOT 0-1000)
+    sp_canon = gen.generate(sample, 0.90, random.Random(3), forced_task_type="grounded_ocr", forced_format="json_canonical")
+    assert "NOT 0–1000" in sp_canon.prompt
+
+    # 2. strict_schema_ocr pixel tasks include WxH in both schema description and prompt, and sync_task_pixel_size injects WxH even when same_size
+    pixel_specs = [
+        gen.generate(sample, 0.85, random.Random(s), forced_task_type="strict_schema_ocr")
+        for s in range(40)
+    ]
+    pix = next(sp for sp in pixel_specs if sp.dynamic_spec and sp.dynamic_spec.coord_scale == "pixel" and sp.dynamic_spec.box_key)
+    w, h = pix.image_size
+    assert f"{w}x{h}" in pix.prompt
+    assert f"{w}x{h}" in json.dumps(pix.json_schema)
+
+    # Legacy manifest task missing WxH in prompt gets it injected by sync_task_pixel_size even at same size
+    legacy = replace(pix, prompt="Emit strict JSON matching schema.")
+    synced = sync_task_pixel_size(legacy, (w, h))
+    assert f"{w}x{h}" in synced.prompt
+
+    # 3. grid_overlay earns quality-gated positive tool credit on grounded_ocr
+    eng = RewardEngine()
+    rec = ToolCallRecord(name="grid_overlay", arguments={"step": 200}, ok=True, turn=1)
+    rb = eng.score(sp_canon, sp_canon.target_text or "", tool_calls_used=1, tool_history=[rec])
+    assert rb.tool_bonus > 0.0, f"Expected positive grid_overlay credit on grounded_ocr, got {rb.to_dict()}"
+
