@@ -433,11 +433,12 @@ def test_strict_json_schema_conformance(tmp_path: Path):
     rb_ok = eng.score(sp, sp.target_text)
     assert rb_ok.total >= 0.92 and rb_ok.details["schema_valid"] is True
 
-    # Extra forbidden property fails strictly
+    # Extra forbidden property fails schema validation and reduces format credit instead of zeroing the episode
     bad_obj = json.loads(sp.target_text)
     bad_obj["unexpected_extra_key"] = 123
     rb_bad = eng.score(sp, json.dumps(bad_obj))
-    assert rb_bad.format_reward == 0.0 and rb_bad.details["schema_valid"] is False
+    assert rb_bad.format_reward == 0.35 and rb_bad.details["schema_valid"] is False
+    assert rb_bad.total < rb_ok.total and rb_bad.total > 0.50
 
 
 def test_grounded_tool_reward_and_scratchpad_tools(tmp_path: Path):
@@ -664,10 +665,10 @@ def test_reward_shaping_and_low_var_group_suppression(tmp_path: Path):
         shape_training_reward,
     )
 
-    # Convex sharpening amplifies high-accuracy contrast
+    # Smooth convex sharpening (no discontinuous cliffs) matches Fireworks adapter
     assert shape_training_reward(0.50, scale=2.0) == 0.75
-    assert shape_training_reward(0.85, scale=2.0) > shape_training_reward(0.75, scale=2.0) + 0.70
-    assert shape_training_reward(1.00, scale=2.0) == 3.0
+    assert shape_training_reward(0.85, scale=2.0) > shape_training_reward(0.75, scale=2.0) + 0.25
+    assert shape_training_reward(1.00, scale=2.0) == 2.0
 
     # OCRMessageEnv preserves raw reward/total while returning shaped reward when enabled
     ds = _make_sample_dataset(tmp_path)
@@ -680,7 +681,8 @@ def test_reward_shaping_and_low_var_group_suppression(tmp_path: Path):
     asyncio.run(env.initial_observation())
     res = asyncio.run(env.step({"role": "assistant", "content": spec.target_text or ""}))
     assert res.metrics["reward/total"] >= 0.99
-    assert res.reward >= 2.95 and res.metrics["reward/shaped"] == res.reward
+    assert res.metrics["reward/base_total"] >= 0.99
+    assert res.reward >= 1.98 and res.metrics["reward/shaped"] == res.reward
 
     # Low-variance group suppression flattens dead groups to exact constant mean
     gb = OCREnvGroupBuilder(task_manifest_dict=spec.to_manifest_dict(), min_group_reward_std=0.05)
@@ -1440,11 +1442,11 @@ def test_grounding_scale_clarity_and_grid_credit(tmp_path: Path):
     synced = sync_task_pixel_size(legacy, (w, h))
     assert f"{w}x{h}" in synced.prompt
 
-    # 3. grid_overlay earns quality-gated positive tool credit on grounded_ocr
+    # 3. Positive tool bonuses are disabled (pure outcome accuracy + penalty-only tool hygiene)
     eng = RewardEngine()
     rec = ToolCallRecord(name="grid_overlay", arguments={"step": 200}, ok=True, turn=1)
     rb = eng.score(sp_canon, sp_canon.target_text or "", tool_calls_used=1, tool_history=[rec])
-    assert rb.tool_bonus > 0.0, f"Expected positive grid_overlay credit on grounded_ocr, got {rb.to_dict()}"
+    assert rb.tool_bonus == 0.0, f"Expected zero positive tool bonus, got {rb.to_dict()}"
 
 
 def test_batch_checkpoint_budget_and_tool_cap(tmp_path: Path, monkeypatch):
@@ -1550,5 +1552,171 @@ def test_batch_checkpoint_budget_and_tool_cap(tmp_path: Path, monkeypatch):
     assert rows2[0]["completion_tokens"] == 6000
     assert abs(rows2[0]["cost_usd"] - 0.104) < 1e-6
     assert not ckpt_file.exists()
+
+
+def test_external_audit_probe_fixes(tmp_path: Path):
+    """Regression suite covering every reward exploit, tool bug, curriculum bug, and env scaling bug from the audit."""
+    from veriread.adapters.fireworks_adapter import AdaptiveTaskSampler, shape_training_reward as fw_shape
+    from veriread.adapters.tinker_adapter import shape_training_reward as tk_shape
+    from veriread.rewards import RewardBreakdown, _raster_mask_iou
+    from veriread.tasks import TaskSpec
+    from veriread.tools import ToolCall, VisualToolExecutor
+
+    ds = _make_sample_dataset(tmp_path)
+    eng = RewardEngine()
+
+    # 1. Abstention hedge blocked
+    sp_unans = TaskSpec(
+        task_id="t_unans", sample_id="s1", code="A1", image_path="", image_size=(800, 600),
+        task_type="vqa_unanswerable", output_format="vqa_short", prompt="?",
+        image_complexity=0.5, task_complexity=0.5,
+        target_vqa={"kind": "unanswerable", "answer": "UNANSWERABLE"},
+    )
+    assert eng.score(sp_unans, "Acme Corp n/a").total == 0.0
+    assert eng.score(sp_unans, "n/a").total == 1.0
+    assert eng.score(sp_unans, "Not found.").total == 1.0
+
+    # 2. Color enumeration blocked
+    sp_col = TaskSpec(
+        task_id="t_col", sample_id="s1", code="A1", image_path="", image_size=(800, 600),
+        task_type="vqa_attribute", output_format="vqa_short", prompt="?",
+        image_complexity=0.5, task_complexity=0.5,
+        target_vqa={"kind": "color", "answer": "#0000FF", "family": "blue"},
+    )
+    assert eng.score(sp_col, "black white gray red orange yellow green blue").total == 0.0
+    assert eng.score(sp_col, "blue").total == 0.85
+
+    # 3. Repetition penalty respects ground truth (receipt with 9 identical lines)
+    receipt_lines = [TextLine(text="1 x Coffee 3.50", polygon=[Point(x=5, y=5 + i * 5), Point(x=60, y=5 + i * 5), Point(x=60, y=9 + i * 5), Point(x=5, y=9 + i * 5)]) for i in range(9)]
+    receipt_ann = OCRAnnotation(objects=[Text(lines=receipt_lines)])
+    receipt_txt = "\n".join(["1 x Coffee 3.50"] * 9)
+    sp_rcpt = TaskSpec(
+        task_id="t_rcpt", sample_id="s1", code="A5", image_path="", image_size=(800, 600),
+        task_type="full_ocr", output_format="plain_text", prompt="Read",
+        image_complexity=0.5, task_complexity=0.5, target_annotation=receipt_ann, target_text=receipt_txt,
+    )
+    rb_rcpt = eng.score(sp_rcpt, receipt_txt)
+    assert rb_rcpt.total >= 0.99 and rb_rcpt.details["repetition_loop"] is False
+
+    # 4. Truncation on empty-target task must score 0.0 (not 0.85)
+    empty_ann = OCRAnnotation(objects=[], no_text=True)
+    sp_empty = TaskSpec(
+        task_id="t_empty", sample_id="s1", code="B12", image_path="", image_size=(800, 600),
+        task_type="neg_no_text", output_format="plain_text", prompt="Read",
+        image_complexity=0.2, task_complexity=0.5, target_annotation=empty_ann, target_text="",
+    )
+    assert eng.score(sp_empty, "", truncated=True).total == 0.0
+    # 5a. Hallucinating text on no-text image must score 0.0 (no 0.25 floor)
+    assert eng.score(sp_empty, "HELLO WORLD").total == 0.0
+
+    # 5b. Junk floors removed ("x" on full_ocr and unit_test_ocr)
+    sample_a1 = ds.get("A1__easy_1")
+    sp_full = TaskGenerator(dataset=ds).generate(sample_a1, 0.5, random.Random(1), forced_task_type="full_ocr", forced_format="plain_text")
+    assert eng.score(sp_full, "x").total < 0.05
+    sp_ut = TaskGenerator(dataset=ds).generate(sample_a1, 0.5, random.Random(1), forced_task_type="unit_test_ocr", forced_format="plain_text")
+    assert eng.score(sp_ut, "x").total < 0.05
+
+    # 6. Scene-text reading order tolerance + Markdown syntax normalization
+    b_ann = OCRAnnotation(objects=[
+        Text(lines=[TextLine(text="OPEN 24 HOURS", polygon=[Point(x=10, y=10), Point(x=40, y=10), Point(x=40, y=20), Point(x=10, y=20)])]),
+        Text(lines=[TextLine(text="FRESH COFFEE", polygon=[Point(x=60, y=10), Point(x=90, y=10), Point(x=90, y=20), Point(x=60, y=20)])]),
+    ])
+    sp_scene = TaskSpec(
+        task_id="t_scene", sample_id="s1", code="B1", image_path="", image_size=(800, 600),
+        task_type="full_ocr", output_format="plain_text", prompt="Read",
+        image_complexity=0.6, task_complexity=0.5, target_annotation=b_ann,
+    )
+    assert eng.score(sp_scene, "FRESH COFFEE\nOPEN 24 HOURS").total >= 0.80
+
+    md_ann = OCRAnnotation(objects=[
+        Text(lines=[TextLine(text="Item Price", polygon=[Point(x=10, y=10), Point(x=90, y=10), Point(x=90, y=20), Point(x=10, y=20)])]),
+        Text(lines=[TextLine(text="Tea 3.00", polygon=[Point(x=10, y=25), Point(x=90, y=25), Point(x=90, y=35), Point(x=10, y=35)])]),
+    ])
+    sp_md = TaskSpec(
+        task_id="t_md", sample_id="s1", code="A1", image_path="", image_size=(800, 600),
+        task_type="full_ocr", output_format="markdown", prompt="Read",
+        image_complexity=0.3, task_complexity=0.5, target_annotation=md_ann,
+    )
+    assert eng.score(sp_md, "| **Item** | **Price** |\n| --- | --- |\n| Tea | 3.00 |").total >= 0.99
+
+    # 7. ocr_verify_correct long-page cliff fixed
+    clean_lines = [f"Line {i:03d}: The quick brown fox jumps over the lazy dog 1234567890." for i in range(70)]
+    draft_lines = list(clean_lines)
+    draft_lines[35] = draft_lines[35].replace("brown", "br0wn")
+    fixed_with_1_typo = list(clean_lines)
+    fixed_with_1_typo[10] = fixed_with_1_typo[10].replace("quick", "quikc")
+    sp_vc = TaskSpec(
+        task_id="t_vc", sample_id="s1", code="A1", image_path="", image_size=(800, 600),
+        task_type="ocr_verify_correct", output_format="vqa_json", prompt="Verify",
+        image_complexity=0.5, task_complexity=0.7,
+        target_vqa={"kind": "verify_correct", "status": "corrected", "draft_text": "\n".join(draft_lines), "clean_text": "\n".join(clean_lines)},
+    )
+    rb_fixed = eng.score(sp_vc, json.dumps({"status": "corrected", "corrected_text": "\n".join(fixed_with_1_typo)}))
+    rb_echo = eng.score(sp_vc, json.dumps({"status": "corrected", "corrected_text": "\n".join(draft_lines)}))
+    assert rb_fixed.total >= 0.95, rb_fixed.to_dict()
+    assert rb_echo.total <= 0.16, rb_echo.to_dict()
+
+    # 8. Yes/no startswith bug fixed
+    sp_yn = TaskSpec(
+        task_id="t_yn", sample_id="s1", code="A1", image_path="", image_size=(800, 600),
+        task_type="vqa_rule_logic", output_format="vqa_short", prompt="?",
+        image_complexity=0.3, task_complexity=0.5, target_vqa={"kind": "yes_no", "answer": "no"},
+    )
+    for bad_no in ("None of these", "Not sure", "Nothing"):
+        assert eng.score(sp_yn, bad_no).total == 0.0
+    assert eng.score(sp_yn, "No, it is not.").total == 1.0
+
+    # 9. Cumulative orientation (2x rotate_view(90)) + tool composition (rotate -> crop) + aux spam penalty
+    img_p = tmp_path / "rect_400x200.png"
+    im_rect = Image.new("RGB", (400, 200), (255, 255, 255))
+    im_rect.save(img_p)
+    ex = VisualToolExecutor(img_p)
+    r1 = ex.execute(ToolCall("rotate_view", {"angle_deg": 90}), turn=1, encode_data_url=False)
+    r2 = ex.execute(ToolCall("rotate_view", {"angle_deg": 90}), turn=2, encode_data_url=False)
+    assert r1.ok and r2.ok and r2.record is not None and not r2.record.is_duplicate
+
+    sp_rot180 = TaskSpec(
+        task_id="t_r180", sample_id="s1", code="A1", image_path=str(img_p), image_size=(400, 200),
+        task_type="orientation_trap", output_format="plain_text", prompt="Read",
+        image_complexity=0.5, task_complexity=0.5, image_transform="rot180",
+        target_annotation=b_ann,
+    )
+    rb_rot = eng.score(sp_rot180, "OPEN 24 HOURS\nFRESH COFFEE", tool_calls_used=2, tool_history=ex.history)
+    assert rb_rot.details["fixed_orientation"] is True and rb_rot.details["duplicate_calls"] == 0 and rb_rot.tool_bonus == 0.0
+
+    # rotate_view(90) -> crop_zoom composes on rotated 200x400 image (half width=100, full height=400)
+    ex_comp = VisualToolExecutor(img_p)
+    ex_comp.execute(ToolCall("rotate_view", {"angle_deg": 90}), turn=1, encode_data_url=False)
+    rc = ex_comp.execute(ToolCall("crop_zoom", {"x0": 0, "y0": 0, "x1": 500, "y1": 1000, "scale": 1.0}), turn=2, encode_data_url=False)
+    assert rc.image_size == (100, 400), f"Expected rotated crop (100, 400), got {rc.image_size}"
+
+    # 5 mask_region calls are penalized and base_total stays separate from total
+    ex_spam = VisualToolExecutor(img_p)
+    for k in range(5):
+        ex_spam.execute(ToolCall("mask_region", {"x0": k * 100, "y0": 0, "x1": k * 100 + 80, "y1": 80}), turn=k + 1, encode_data_url=False)
+    rb_spam = eng.score(sp_scene, "OPEN 24 HOURS\nFRESH COFFEE", tool_calls_used=5, tool_history=ex_spam.history)
+    assert rb_spam.tool_bonus < 0.0 and rb_spam.base_total > rb_spam.total
+
+    # 10. Core env.reset syncs pixel tasks to max_image_side
+    big_p = tmp_path / "big_3200x2400.png"
+    Image.new("RGB", (3200, 2400), (255, 255, 255)).save(big_p)
+    from veriread.dataset import OCRSample
+    from veriread.difficulty import score_image_complexity
+    big_s = OCRSample("A1__big", "A1", big_p, b_ann, {"id": "big", "code": "A1", "width": 3200, "height": 2400}, score_image_complexity(b_ann, code="A1"))
+    env = MultiTurnOCREnv(ds, max_image_side=1600)
+    obs = env.reset(seed=0, sample=big_s, task_type="grounded_ocr", output_format="json_pixels")
+    assert "1600x1200" in obs.user_prompt and env._task is not None and env._task.image_size == (1600, 1200)
+
+    # 11. Fireworks AdaptiveTaskSampler sorts by complexity.score + aligned shaping
+    sampler = AdaptiveTaskSampler(ds)
+    scores = [s.complexity.score for s in sampler._by_img_c]
+    assert scores == sorted(scores) and scores[0] < scores[-1]
+    assert abs(fw_shape(RewardBreakdown(total=0.85), 2.0) - tk_shape(0.85, 2.0)) < 1e-9
+
+    # 12. True polygon mask IoU distinguishes rotated diagonal polygon from its axis-aligned bbox
+    diag_poly = [Point(x=10, y=50), Point(x=50, y=10), Point(x=90, y=50), Point(x=50, y=90)]
+    bbox_poly = [Point(x=10, y=10), Point(x=90, y=10), Point(x=90, y=90), Point(x=10, y=90)]
+    assert _raster_mask_iou([diag_poly], [bbox_poly]) < 0.55
+
 
 

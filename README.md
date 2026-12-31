@@ -12,7 +12,7 @@ Built for training and evaluating multimodal vision-language models (VLMs) with 
 - **Interactive Visual Inspection Tools:** Multi-turn episodes allow the model to crop & zoom at full native resolution, un-rotate or un-mirror orientation traps, boost contrast on faded scans, overlay coordinate grids/rulers, or highlight/mask regions — with grounded tool-use credit gated on answer quality.
 - **Mixed Multi-Turn & Single-Turn Training:** Supports mixing multi-turn tool-assisted episodes (`enable_tools=True`, `max_turns=5`) with direct single-turn no-tool episodes (`single_turn_prob=0.30`, emphasizing Markdown/plain-text transcription and direct VQA) for stronger generalization to both agentic and single-pass OCR benchmarks.
 - **Two-Knob Category-Stratified Curriculum:** Smoothly schedules both `image_complexity` and `task_complexity` while sampling uniformly across all 61 visual categories to prevent majority-category skew.
-- **GRPO / CISPO RL Hygiene:** Includes convex reward sharpening with high-accuracy threshold bonuses (`shape_training_reward`), near-constant dead-group suppression (`min_group_reward_std`), repetition-loop detection, and unshaped `[0, 1]` evaluation metrics.
+- **GRPO / CISPO RL Hygiene:** Includes optional smooth convex reward sharpening (`shape_training_reward`), near-constant dead-group suppression (`min_group_reward_std`), GT-aware repetition-loop detection, and unshaped `[0, 1]` evaluation metrics with separate `base_total`.
 - **Framework Adapters Out of the Box:** Ready-to-run adapters for **Tinker Cookbook** (`OCRRLDatasetBuilder`, `OCRMessageEnv`, `OCREnvGroupBuilder`), **Hugging Face TRL**, and **OpenRouter / OpenAI-compatible** evaluation harnesses.
 
 ---
@@ -129,8 +129,8 @@ Each episode returns a decomposed `RewardBreakdown`:
 - `vqa_reward`: Exact/numeric/set/grounded VQA verifier (smooth `0.50*ans + 0.35*geom + 0.15*sqrt(ans*geom)` for `vqa_grounded`; relative error reduction for `ocr_verify_correct`).
 - `format_reward`: Strict parser & JSON-Schema validator check (with `0.70` partial credit for minor numeric-bound overflows only).
 - `grouping_reward` & `attribute_reward`: Block-level grouping and metadata fidelity.
-- `tool_bonus`: Small grounded credit for fixing orientation traps or focused (`<=40%` area) crops on targeted evidence/region tasks (gated on final answer quality >= `0.70`, zero bonus on arbitrary full-page crops), with penalties for duplicate/empty/excess calls.
-- **Training Shaping (train-only):** `shape_training_reward` applies convex sharpening (`0.5*r + 0.5*r^2 + 0.25*(r>=0.85) + 0.25*(r>=0.95)`) scaled by `2.0`, while `min_group_reward_std` flattens dead near-constant groups for GRPO/CISPO. Eval always uses raw `[0, 1]` rewards.
+- `tool_bonus`: Penalty-only tool hygiene (`<= 0`, zero positive tool bonuses) penalizing failed, duplicate, empty-crop, or excessive spam tool calls.
+- **Training Shaping (train-only):** optional `shape_training_reward` applies smooth convex sharpening (`0.5*r + 0.5*r^2`) scaled by `2.0` identically across Tinker and Fireworks adapters (disabled by default in current runs), while `min_group_reward_std` flattens dead near-constant groups for GRPO/CISPO. Eval always uses raw `[0, 1]` rewards and reports `base_total` (pure accuracy without tool penalties) alongside `total`.
 
 ---
 

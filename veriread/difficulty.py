@@ -7,7 +7,7 @@ from typing import Any
 
 from .schema import OCRAnnotation, polygon_tilt_deg, polygon_to_bbox
 
-# Category difficulty priors in [0.0, 1.0] based on empirical error/disagreement rates across the rubric.
+# Hand-set category complexity priors in [0.0, 1.0], combined with annotation-derived density/geometry/script/legibility features.
 CATEGORY_COMPLEXITY_PRIOR: dict[str, float] = {
     # Clean born-digital / simple UI / negative controls
     "A1": 0.15, "A7": 0.25, "A8": 0.25, "A10": 0.20, "A11": 0.20,

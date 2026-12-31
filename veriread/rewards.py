@@ -20,6 +20,7 @@ from .transforms import TRANSFORM_METADATA
 @dataclass
 class RewardBreakdown:
     total: float
+    base_total: float = 0.0
     format_reward: float = 0.0
     text_reward: float = 0.0
     geometry_reward: float = 0.0
@@ -33,6 +34,7 @@ class RewardBreakdown:
     def to_dict(self) -> dict[str, Any]:
         return {
             "total": round(self.total, 4),
+            "base_total": round(self.base_total, 4),
             "format_reward": round(self.format_reward, 4),
             "text_reward": round(self.text_reward, 4),
             "geometry_reward": round(self.geometry_reward, 4),
@@ -51,6 +53,26 @@ def _norm_str(s: str) -> str:
 
 def _norm_compact(s: str) -> str:
     return re.sub(r"\s+", "", unicodedata.normalize("NFKC", s or "")).lower()
+
+
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+")
+_MD_EMPH_RE = re.compile(r"(\*\*|__|\*|_|~~|`)")
+
+
+def _strip_markdown_syntax(s: str) -> str:
+    """Normalize standard Markdown syntax (tables, bold/italic, headings) so valid Markdown isn't penalized vs house rendering."""
+    out_lines: list[str] = []
+    for raw in (s or "").splitlines():
+        if _MD_TABLE_SEP_RE.match(raw):
+            continue
+        ln = _MD_HEADING_RE.sub("", raw)
+        ln = ln.replace("|", " ")
+        ln = _MD_EMPH_RE.sub("", ln)
+        ln = ln.strip()
+        if ln:
+            out_lines.append(ln)
+    return "\n".join(out_lines)
 
 
 _TOKEN_RE = re.compile(r"\w+|[^\w\s]")
@@ -135,9 +157,10 @@ def _hex_color_sim(c1: str, c2: str) -> float:
 def _raster_mask_iou(
     gt_polys: list[list[Point]],
     pr_polys: list[list[Point]],
-    grid: int = 500,
+    grid: int = 1000,
+    use_bbox_only: bool = False,
 ) -> float:
-    """Fast high-resolution (0.2%) scanline-interval mask IoU over bounding boxes."""
+    """Fast high-resolution (0.1%) scanline-interval mask IoU over polygons (or bboxes when use_bbox_only=True)."""
     if not gt_polys and not pr_polys:
         return 1.0
     if not gt_polys or not pr_polys:
@@ -147,15 +170,41 @@ def _raster_mask_iou(
         rows: dict[int, list[tuple[int, int]]] = {}
         scale = grid / 100.0
         for poly in polys:
-            bb = polygon_to_bbox(poly)
-            if not bb:
+            if not poly:
                 continue
-            x0 = max(0, min(grid, int(round(bb[0] * scale))))
-            x1 = max(x0 + 1, min(grid, int(round(bb[2] * scale))))
-            y0 = max(0, min(grid, int(round(bb[1] * scale))))
-            y1 = max(y0 + 1, min(grid, int(round(bb[3] * scale))))
-            for y in range(y0, y1):
-                rows.setdefault(y, []).append((x0, x1))
+            if use_bbox_only or len(poly) < 3:
+                bb = polygon_to_bbox(poly)
+                if not bb:
+                    continue
+                x0 = max(0, min(grid, int(round(bb[0] * scale))))
+                x1 = max(x0 + 1, min(grid, int(round(bb[2] * scale))))
+                y0 = max(0, min(grid, int(round(bb[1] * scale))))
+                y1 = max(y0 + 1, min(grid, int(round(bb[3] * scale))))
+                for y in range(y0, y1):
+                    rows.setdefault(y, []).append((x0, x1))
+                continue
+            pts = [(float(p.x) * scale, float(p.y) * scale) for p in poly]
+            ys = [p[1] for p in pts]
+            y_min = max(0, int(math.floor(min(ys))))
+            y_max = min(grid, int(math.ceil(max(ys))))
+            if y_max <= y_min:
+                y_max = min(grid, y_min + 1)
+            n = len(pts)
+            for y in range(y_min, y_max):
+                yc = y + 0.5
+                xs: list[float] = []
+                for i in range(n):
+                    x1p, y1p = pts[i]
+                    x2p, y2p = pts[(i + 1) % n]
+                    if (y1p <= yc < y2p) or (y2p <= yc < y1p):
+                        t = (yc - y1p) / (y2p - y1p)
+                        xs.append(x1p + t * (x2p - x1p))
+                if len(xs) >= 2:
+                    xs.sort()
+                    for k in range(0, len(xs) - 1, 2):
+                        xa = max(0, min(grid, int(round(xs[k]))))
+                        xb = max(xa + 1, min(grid, int(round(xs[k + 1]))))
+                        rows.setdefault(y, []).append((xa, xb))
         merged: dict[int, list[tuple[int, int]]] = {}
         for y, segs in rows.items():
             segs.sort()
@@ -402,21 +451,22 @@ def _grouping_f1(
 
 
 def _score_unit_tests(prediction: str, unit_tests: dict[str, Any]) -> tuple[float, dict[str, Any]]:
-    """Evaluate olmOCR-2 style present / absent / order assertions."""
-    pred_low = _norm_str(prediction).lower()
+    """Evaluate olmOCR-2 style present / absent / order assertions.
+
+    Absent-decoy credit is gated on present-test recall so trivial junk answers
+    (like "x") cannot harvest free points from absent decoys.
+    """
     pred_compact = _norm_compact(prediction)
     present_list: list[str] = unit_tests.get("present") or []
     absent_list: list[str] = unit_tests.get("absent") or []
     order_list: list[list[str]] = unit_tests.get("order") or []
 
-    passed = 0
     total = 0
     pres_ok = 0
     for p in present_list:
         total += 1
         pc = _norm_compact(p)
         if pc and pc in pred_compact:
-            passed += 1
             pres_ok += 1
 
     abs_ok = 0
@@ -424,7 +474,6 @@ def _score_unit_tests(prediction: str, unit_tests: dict[str, Any]) -> tuple[floa
         total += 1
         ac = _norm_compact(a)
         if ac not in pred_compact:
-            passed += 1
             abs_ok += 1
 
     ord_ok = 0
@@ -435,12 +484,13 @@ def _score_unit_tests(prediction: str, unit_tests: dict[str, Any]) -> tuple[floa
         pa, pb = _norm_compact(pair[0]), _norm_compact(pair[1])
         ia, ib = pred_compact.find(pa), pred_compact.find(pb)
         if ia >= 0 and ib >= 0 and ia < ib:
-            passed += 1
             ord_ok += 1
 
-    score = (passed / total) if total > 0 else 1.0
+    present_recall = (pres_ok / len(present_list)) if present_list else (1.0 if pred_compact else 0.0)
+    effective_passed = float(pres_ok + ord_ok) + float(abs_ok) * present_recall
+    score = (effective_passed / total) if total > 0 else 1.0
     return score, {
-        "unit_tests_passed": passed,
+        "unit_tests_passed": round(effective_passed, 3),
         "unit_tests_total": total,
         "present_passed": pres_ok,
         "absent_passed": abs_ok,
@@ -455,13 +505,14 @@ def _compute_grounded_tool_bonus(
     tool_history: list[ToolCallRecord] | None,
 ) -> tuple[float, dict[str, Any]]:
     """
-    Grounded / counterfactual anti-placebo tool credit assignment:
-      - Positive credit is strictly gated on final `base_quality >= 0.60` (scaled by `base_quality`),
-        so placebo tool calls on wrong answers earn 0.
-      - Spatial tools (`crop_zoom`, `enhance_view` with box, `highlight_box`) earn credit only if
-        their box actually intersects GT text (or the task's evidence/region box).
-      - On orientation/mirror traps, calling the compensating `rotate_view` or `flip_view` earns grounded credit.
-      - Duplicate, failed, or excessive spam calls incur explicit penalties regardless of answer quality.
+    Outcome-pure tool hygiene accounting (penalties only, zero positive tool bonuses):
+      - No positive tool bonuses (eliminates placebo tool farming).
+      - Failed calls (-0.03), duplicate calls (-0.04), empty crops (-0.015), and excessive/spam
+        calls incur penalties.
+      - Cumulative orientation tracking: multiple rotate_view/flip_view calls compose so e.g.
+        two rotate_view(90) calls count as fixing a 180-deg rotation.
+      - Auxiliary tools (enhance_view, grid_overlay, draw_ruler, mask_region) are capped at
+        1 free call per tool type (max 2 total) so repeated aux spam is penalized.
     """
     if tool_calls_used <= 0 and not tool_history:
         return 0.0, {}
@@ -473,9 +524,7 @@ def _compute_grounded_tool_bonus(
         penalty -= 0.05 * (n_calls - 8)
 
     if not hist:
-        # Backward-compatible fallback when only tool_calls_used integer is provided
-        bonus = (0.03 * base_quality) if (task.image_complexity >= 0.55 and base_quality >= 0.60 and n_calls <= 3) else 0.0
-        return round(bonus + penalty, 4), {"tool_calls": n_calls}
+        return round(penalty, 4), {"tool_calls": n_calls}
 
     # Build target spatial boxes (evidence/region preferred, else all GT line boxes)
     target_boxes: list[tuple[float, float, float, float]] = []
@@ -491,18 +540,19 @@ def _compute_grounded_tool_bonus(
             if bb:
                 target_boxes.append(bb)
 
-    raw_credit = 0.0
     grounded_hits = 0
     aux_useful = 0
+    aux_per_tool: dict[str, int] = {}
     empty_crops = 0
     dup_calls = 0
     failed_calls = 0
     fixed_orientation = False
+    orient_steps_used = 0
+    cum_rot = 0.0
+    cum_hflip = False
+    cum_vflip = False
 
     tr_meta = TRANSFORM_METADATA.get(task.image_transform) if task.image_transform else None
-
-    # Check whether the task has a specific localized target box (vs full-page OCR)
-    has_specific_target = bool(task.metadata.get("evidence_box_norm100") or task.metadata.get("region_norm100"))
 
     for rec in hist:
         if not rec.ok:
@@ -514,59 +564,59 @@ def _compute_grounded_tool_bonus(
             penalty -= 0.04
             continue
 
-        # Check orientation-fix grounding
-        if tr_meta:
-            if tr_meta["undo_tool"] == "rotate_view" and rec.name == "rotate_view":
-                ang = float(rec.arguments.get("angle_deg", 0.0)) % 360.0
+        # Track cumulative orientation state
+        if rec.name == "reset_view":
+            cum_rot = 0.0
+            cum_hflip = False
+            cum_vflip = False
+            continue
+        if rec.name == "rotate_view":
+            cum_rot = (cum_rot + float(rec.arguments.get("angle_deg", 0.0))) % 360.0
+            if tr_meta and tr_meta["undo_tool"] == "rotate_view":
                 expected = float(tr_meta["undo_angle_deg"]) % 360.0
-                if abs(ang - expected) <= 15.0 or abs((ang - expected + 360.0) % 360.0) <= 15.0:
-                    if not fixed_orientation:
+                if not fixed_orientation:
+                    orient_steps_used += 1
+                    if abs(cum_rot - expected) <= 15.0 or abs((cum_rot - expected + 360.0) % 360.0) <= 15.0:
                         fixed_orientation = True
-                        raw_credit += 0.025
-                    continue
-            elif tr_meta["undo_tool"] == "flip_view" and rec.name == "flip_view":
-                if str(rec.arguments.get("direction", "")).lower() == str(tr_meta["undo_direction"]):
-                    if not fixed_orientation:
+                continue
+        if rec.name == "flip_view":
+            direction = str(rec.arguments.get("direction", "horizontal")).lower()
+            if direction == "vertical":
+                cum_vflip = not cum_vflip
+            else:
+                cum_hflip = not cum_hflip
+            if tr_meta and tr_meta["undo_tool"] == "flip_view":
+                exp_dir = str(tr_meta["undo_direction"]).lower()
+                if not fixed_orientation:
+                    orient_steps_used += 1
+                    if (exp_dir == "horizontal" and cum_hflip) or (exp_dir == "vertical" and cum_vflip):
                         fixed_orientation = True
-                        raw_credit += 0.025
-                    continue
+                continue
 
-        # Check spatial box grounding (mask_region intentionally masks background/distractors, so don't penalize it)
+        # Check spatial box grounding (mask_region intentionally masks background/distractors)
         if rec.box_norm100 is not None and rec.name != "mask_region" and target_boxes:
             if any(_boxes_intersect(rec.box_norm100, tb) for tb in target_boxes):
                 grounded_hits += 1
-                # Only grant positive crop credit for a focused crop on a specific target region/evidence task,
-                # never for arbitrary crops on general full-page OCR (prevents tool-bonus farming).
-                bx0, by0, bx1, by1 = rec.box_norm100
-                crop_area_frac = max(0.0, (bx1 - bx0) * (by1 - by0)) / 10000.0
-                if has_specific_target and grounded_hits == 1 and crop_area_frac <= 0.40:
-                    raw_credit += 0.015
             else:
                 empty_crops += 1
                 penalty -= 0.015
         elif rec.name in ("draw_ruler", "grid_overlay", "enhance_view", "mask_region"):
-            aux_useful += 1
-            # Encourage coordinate-grid / ruler usage on whole-image grounding tasks (quality-gated)
-            if (
-                rec.name in ("grid_overlay", "draw_ruler")
-                and aux_useful == 1
-                and task.task_type in ("grounded_ocr", "strict_schema_ocr")
-                and (
-                    task.output_format in ("json_canonical", "json_blocks", "json_pixels")
-                    or (task.dynamic_spec is not None and task.dynamic_spec.box_key is not None)
-                )
-            ):
-                raw_credit += 0.015
+            # Cap free aux calls to 1 per tool type and 2 total so repeated aux spam incurs step penalty
+            cnt_this = aux_per_tool.get(rec.name, 0)
+            if cnt_this < 1 and aux_useful < 2:
+                aux_per_tool[rec.name] = cnt_this + 1
+                aux_useful += 1
 
-    # Gentle step-efficiency penalty for ungrounded/unnecessary calls beyond 1
-    useful_calls = grounded_hits + (1 if fixed_orientation else 0) + aux_useful
-    unnecessary_calls = max(0, n_calls - max(1, useful_calls) - empty_crops - dup_calls - failed_calls)
+    # Gentle step-efficiency penalty for ungrounded/unnecessary calls
+    useful_calls = grounded_hits + (orient_steps_used if fixed_orientation else 0) + aux_useful
+    unnecessary_calls = max(0, n_calls - useful_calls - empty_crops - dup_calls - failed_calls)
+    # Allow 1 exploratory call if nothing else was useful, except when all calls are ungrounded aux spam
+    if useful_calls == 0 and unnecessary_calls > 0 and n_calls == 1:
+        unnecessary_calls = 0
     if unnecessary_calls > 0:
-        penalty -= min(0.048, 0.012 * unnecessary_calls)
+        penalty -= min(0.06, 0.012 * unnecessary_calls)
 
-    # Gate all positive credit on final answer quality >= 0.70
-    gated_credit = min(0.03, raw_credit) * base_quality if base_quality >= 0.70 else 0.0
-    total_tool = round(gated_credit + penalty, 4)
+    total_tool = round(penalty, 4)
     return total_tool, {
         "grounded_hits": grounded_hits,
         "empty_crops": empty_crops,
@@ -574,9 +624,105 @@ def _compute_grounded_tool_bonus(
         "failed_calls": failed_calls,
         "unnecessary_calls": unnecessary_calls,
         "fixed_orientation": fixed_orientation,
-        "tool_credit_gated": round(gated_credit, 4),
+        "tool_credit_gated": 0.0,
         "tool_penalty": round(penalty, 4),
     }
+
+
+_COLOR_FAMILY_ALIASES: dict[str, str] = {
+    "black": "black",
+    "white": "white",
+    "gray": "gray",
+    "grey": "gray",
+    "red": "red",
+    "orange": "orange",
+    "yellow": "yellow",
+    "green": "green",
+    "blue": "blue",
+    "purple": "purple",
+    "violet": "purple",
+    "pink": "pink",
+    "magenta": "pink",
+    "brown": "brown",
+    "cyan": "cyan",
+    "teal": "cyan",
+}
+_COLOR_WORD_RE = re.compile(r"\b(" + "|".join(_COLOR_FAMILY_ALIASES.keys()) + r")\b", re.IGNORECASE)
+_HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}")
+_YES_NO_RE = re.compile(r"^(yes|no)(?:\b|$)", re.IGNORECASE)
+_ABSTENTION_EXACT_RE = re.compile(
+    r"^(?:the answer is\s+)?(?:"
+    r"unanswerable|none|n/?a|not\s+found|not\s+present|not\s+visible|not\s+shown|"
+    r"not\s+applicable|not\s+in\s+(?:the\s+)?image|cannot\s+be\s+determined|can't\s+be\s+determined|"
+    r"no\s+answer|impossible\s+to\s+determine"
+    r")$",
+    re.IGNORECASE,
+)
+
+
+def _score_color_answer(pred_clean: str, expected_hex: str, expected_family: str) -> float:
+    """Score color VQA while blocking multi-color enumeration hedging."""
+    hexes = list(dict.fromkeys(h.lower() for h in _HEX_RE.findall(pred_clean)))
+    if hexes:
+        if len(hexes) > 1:
+            return 0.0
+        return _hex_color_sim(hexes[0], expected_hex)
+    fam = _COLOR_FAMILY_ALIASES.get((expected_family or "").strip().lower(), (expected_family or "").strip().lower())
+    if not fam:
+        return 0.0
+    mentioned = {_COLOR_FAMILY_ALIASES[m.group(1).lower()] for m in _COLOR_WORD_RE.finditer(pred_clean)}
+    if len(mentioned) == 1 and fam in mentioned:
+        return 0.85
+    return 0.0
+
+
+def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> tuple[float, float]:
+    """Score edited lines locally so long pages don't create a 1-typo cliff while still blocking draft echoing."""
+    final_sim = _text_sim(pr_txt, clean_txt)
+    draft_lines = draft_txt.splitlines()
+    clean_lines = clean_txt.splitlines()
+    pr_lines = pr_txt.splitlines()
+
+    changed_indices = [
+        i for i in range(min(len(draft_lines), len(clean_lines)))
+        if _norm_compact(draft_lines[i]) != _norm_compact(clean_lines[i])
+    ]
+    if len(draft_lines) == len(clean_lines) and changed_indices:
+        line_fixes: list[float] = []
+        for idx in changed_indices:
+            d_ln = draft_lines[idx]
+            c_ln = clean_lines[idx]
+            d_err = max(1e-6, 1.0 - _text_sim(d_ln, c_ln))
+            # Prefer aligned line index; if line count drifted, match best nearby/global line
+            if len(pr_lines) == len(clean_lines):
+                p_ln = pr_lines[idx]
+                p_sim = _text_sim(p_ln, c_ln)
+            elif pr_lines:
+                lo = max(0, idx - 3)
+                hi = min(len(pr_lines), idx + 4)
+                p_sim = max(_text_sim(pl, c_ln) for pl in pr_lines[lo:hi])
+            else:
+                p_sim = 0.0
+            p_err = max(0.0, 1.0 - p_sim)
+            line_fixes.append(max(0.0, min(1.0, (d_err - p_err) / d_err)))
+        edit_fix = sum(line_fixes) / len(line_fixes)
+        return edit_fix, final_sim
+
+    draft_sim = _text_sim(draft_txt, clean_txt)
+    draft_err = max(1e-6, 1.0 - draft_sim)
+    final_err = max(0.0, 1.0 - final_sim)
+    err_reduction = max(0.0, min(1.0, (draft_err - final_err) / draft_err))
+    return err_reduction, final_sim
+
+
+def _reference_text_for_loop_check(task: TaskSpec) -> str:
+    if task.target_text:
+        return task.target_text
+    if task.target_annotation is not None:
+        return "\n".join(ln.text for _, _, ln in task.target_annotation.all_lines(include_illegible_empty=False))
+    if task.target_vqa:
+        return str(task.target_vqa.get("clean_text") or task.target_vqa.get("answer") or "")
+    return ""
 
 
 class RewardEngine:
@@ -591,10 +737,28 @@ class RewardEngine:
         tool_history: list[ToolCallRecord] | None = None,
     ) -> RewardBreakdown:
         len_pen = -0.15 if truncated else 0.0
+        # A truncated episode that never emitted a final answer must never earn empty-target credit
+        if truncated and not (prediction or "").strip():
+            t_bonus, t_det = _compute_grounded_tool_bonus(task, 0.0, tool_calls_used, tool_history)
+            return RewardBreakdown(
+                total=0.0,
+                base_total=0.0,
+                format_reward=0.0,
+                tool_bonus=t_bonus,
+                length_penalty=len_pen,
+                details={"truncated": True, "repetition_loop": False, **t_det},
+            )
+
         is_json_fmt = task.output_format in (
             "json_lines", "json_blocks", "json_dynamic", "json_schema_strict", "json_canonical", "vqa_json"
         )
         is_loop, loop_pen = detect_repetition_loop(prediction, is_structured_json=is_json_fmt)
+        if is_loop:
+            # Only penalize repetition beyond what the ground truth itself contains
+            gt_ref = _reference_text_for_loop_check(task)
+            gt_is_loop, _ = detect_repetition_loop(gt_ref, is_structured_json=is_json_fmt) if gt_ref else (False, 0.0)
+            if gt_is_loop and len(prediction or "") <= int(1.35 * len(gt_ref)) + 120:
+                is_loop, loop_pen = False, 0.0
         if is_loop:
             len_pen -= loop_pen
 
@@ -605,21 +769,19 @@ class RewardEngine:
         schema_errors: list[str] = []
         schema_fmt_r = 1.0
         if task.json_schema is not None:
+            json_parse_failed = False
             try:
                 parsed_raw = parse_json_lenient(prediction)
                 schema_errors = validate_json_schema(parsed_raw, task.json_schema)
             except Exception as e:
+                json_parse_failed = True
                 schema_errors = [f"JSON parse error: {e}"]
             if schema_errors:
-                # Soften minor numeric-bound overflows (e.g. bbox coord slightly > width/1000)
-                # so the model still gets text/geometry gradient instead of a hard 0.0 cliff.
-                only_numeric_bounds = all(("< minimum " in e or "> maximum " in e) for e in schema_errors)
-                if only_numeric_bounds:
-                    schema_fmt_r = 0.70
-                else:
+                if json_parse_failed:
                     t_bonus, t_det = _compute_grounded_tool_bonus(task, 0.0, tool_calls_used, tool_history)
                     return RewardBreakdown(
-                        total=max(0.0, min(1.0, len_pen + t_bonus)),
+                        total=0.0,
+                        base_total=0.0,
                         format_reward=0.0,
                         tool_bonus=t_bonus,
                         length_penalty=len_pen,
@@ -630,6 +792,9 @@ class RewardEngine:
                             **t_det,
                         },
                     )
+                # Soften schema errors when JSON parsed cleanly so valid content still gets partial gradient
+                only_numeric_bounds = all(("< minimum " in e or "> maximum " in e) for e in schema_errors)
+                schema_fmt_r = 0.70 if only_numeric_bounds else 0.35
 
         pred_ann, fmt_ok, err = parse_prediction_to_annotation(
             prediction, task.output_format, img_size=task.image_size, dynamic_spec=task.dynamic_spec
@@ -637,7 +802,8 @@ class RewardEngine:
         if not fmt_ok or pred_ann is None:
             t_bonus, t_det = _compute_grounded_tool_bonus(task, 0.0, tool_calls_used, tool_history)
             return RewardBreakdown(
-                total=max(0.0, min(1.0, len_pen + t_bonus)),
+                total=0.0,
+                base_total=0.0,
                 format_reward=0.0,
                 tool_bonus=t_bonus,
                 length_penalty=len_pen,
@@ -648,16 +814,17 @@ class RewardEngine:
         gt_lines = gt_ann.all_lines(include_illegible_empty=False)
         pr_lines = pred_ann.all_lines(include_illegible_empty=False)
 
-        # Negative / empty target handling
+        # Negative / empty target handling (zero floor when hallucinating text on no-text image)
         if not gt_lines:
             is_empty_pred = len(pr_lines) == 0
             r_text = 1.0 if is_empty_pred else 0.0
-            base = 0.25 + 0.75 * r_text
-            t_bonus, t_det = _compute_grounded_tool_bonus(task, r_text, tool_calls_used, tool_history)
-            total = max(0.0, min(1.0, base + t_bonus + len_pen))
+            base_total = r_text
+            t_bonus, t_det = _compute_grounded_tool_bonus(task, base_total, tool_calls_used, tool_history)
+            total = max(0.0, min(1.0, base_total + t_bonus + len_pen))
             return RewardBreakdown(
                 total=total,
-                format_reward=1.0,
+                base_total=base_total,
+                format_reward=1.0 if is_empty_pred else 0.0,
                 text_reward=r_text,
                 geometry_reward=r_text,
                 tool_bonus=t_bonus,
@@ -665,10 +832,14 @@ class RewardEngine:
                 details={"gt_empty": True, "pred_lines": len(pr_lines), "repetition_loop": is_loop, **t_det},
             )
 
-        # Page-level text similarity
+        # Page-level text similarity (normalize standard Markdown syntax when output_format == "markdown")
         gt_page = "".join(ln.text for _, _, ln in gt_lines)
         pr_page = "".join(ln.text for _, _, ln in pr_lines)
         page_sim = _text_sim(gt_page, pr_page)
+        if task.output_format == "markdown":
+            gt_md_norm = _strip_markdown_syntax("\n".join(ln.text for _, _, ln in gt_lines))
+            pr_md_norm = _strip_markdown_syntax(prediction)
+            page_sim = max(page_sim, _text_sim(gt_md_norm, pr_md_norm))
 
         # Line-level matching
         use_bbox_only = task.output_format == "json_pixels" or (
@@ -680,10 +851,15 @@ class RewardEngine:
         denom = max(len(gt_lines), len(pr_lines))
         recall_f1 = (2.0 * len(matches) / (len(gt_lines) + len(pr_lines))) if (gt_lines or pr_lines) else 1.0
         matched_text_sim = (sum(m[3] for m in matches) / denom) if denom > 0 else 0.0
+        is_scene_text = (task.code or "").startswith(("B", "BI"))
         if task.output_format in ("plain_text", "markdown"):
-            # Free-flowing prose formats should not penalize reflowing/unwrapping
-            # soft paragraph line breaks when the full page transcription matches.
-            text_reward = page_sim
+            if is_scene_text:
+                # Scene-text annotation reading order is often arbitrary; blend order-invariant line matching
+                # while keeping max with page_sim so reflowed in-order text still scores 1.0.
+                text_reward = max(page_sim, 0.25 * page_sim + 0.75 * matched_text_sim)
+            else:
+                # Free-flowing document prose should not penalize reflowing soft paragraph line breaks
+                text_reward = page_sim
         else:
             text_reward = 0.55 * page_sim + 0.45 * matched_text_sim
 
@@ -741,7 +917,7 @@ class RewardEngine:
             else:
                 gt_polys = [ln.polygon for _, _, ln in gt_lines if ln.polygon]
                 pr_polys = [ln.polygon for _, _, ln in pr_lines if ln.polygon]
-                mask_iou = _raster_mask_iou(gt_polys, pr_polys)
+                mask_iou = _raster_mask_iou(gt_polys, pr_polys, use_bbox_only=use_bbox_only)
                 mean_poly_iou = (sum(m[2] for m in matches) / denom) if denom > 0 else 0.0
                 geom_reward = 0.75 * mean_poly_iou + 0.25 * mask_iou
 
@@ -766,28 +942,33 @@ class RewardEngine:
         )
         attr_reward = self._score_attributes(matches, gt_lines, pr_lines, gt_ann, pred_ann, allowed_attrs=allowed_attrs) if has_attrs else 0.0
 
-        # Task-appropriate weighting
+        # Task-appropriate weighting with content-gated format term (eliminates junk floors like "x" -> 0.16)
         if not pr_lines:
             base_total = 0.0
-        elif task.task_type == "spot_text" and has_geom:
-            base_total = 0.15 * schema_fmt_r + 0.20 * text_reward + 0.65 * geom_reward
-        elif task.output_format == "json_canonical":
-            base_total = 0.10 * schema_fmt_r + 0.30 * text_reward + 0.35 * geom_reward + 0.10 * grp_reward + 0.15 * attr_reward
-        elif task.output_format == "json_schema_strict":
-            if has_geom and has_attrs:
-                base_total = 0.20 * schema_fmt_r + 0.35 * text_reward + 0.35 * geom_reward + 0.10 * attr_reward
-            elif has_geom:
-                base_total = 0.20 * schema_fmt_r + 0.35 * text_reward + 0.45 * geom_reward
-            else:
-                base_total = 0.20 * schema_fmt_r + 0.80 * text_reward
-        elif has_geom and has_attrs:
-            base_total = 0.12 * schema_fmt_r + 0.40 * text_reward + 0.38 * geom_reward + 0.10 * attr_reward
-        elif has_geom:
-            base_total = 0.15 * schema_fmt_r + 0.40 * text_reward + 0.45 * geom_reward
-        elif has_attrs:
-            base_total = 0.15 * schema_fmt_r + 0.70 * text_reward + 0.15 * attr_reward
         else:
-            base_total = 0.15 * schema_fmt_r + 0.85 * text_reward
+            if task.task_type == "spot_text" and has_geom:
+                w_fmt, content_sum = 0.15, 0.20 * text_reward + 0.65 * geom_reward
+            elif task.output_format == "json_canonical":
+                w_fmt, content_sum = 0.10, 0.30 * text_reward + 0.35 * geom_reward + 0.10 * grp_reward + 0.15 * attr_reward
+            elif task.output_format == "json_schema_strict":
+                if has_geom and has_attrs:
+                    w_fmt, content_sum = 0.20, 0.35 * text_reward + 0.35 * geom_reward + 0.10 * attr_reward
+                elif has_geom:
+                    w_fmt, content_sum = 0.20, 0.35 * text_reward + 0.45 * geom_reward
+                else:
+                    w_fmt, content_sum = 0.20, 0.80 * text_reward
+            elif has_geom and has_attrs:
+                w_fmt, content_sum = 0.12, 0.40 * text_reward + 0.38 * geom_reward + 0.10 * attr_reward
+            elif has_geom:
+                w_fmt, content_sum = 0.15, 0.40 * text_reward + 0.45 * geom_reward
+            elif has_attrs:
+                w_fmt, content_sum = 0.15, 0.70 * text_reward + 0.15 * attr_reward
+            else:
+                w_fmt, content_sum = 0.15, 0.85 * text_reward
+
+            content_norm = content_sum / max(1e-6, 1.0 - w_fmt)
+            fmt_gate = min(1.0, content_norm / 0.25)
+            base_total = w_fmt * schema_fmt_r * fmt_gate + content_sum
 
         t_bonus, t_det = _compute_grounded_tool_bonus(task, base_total, tool_calls_used, tool_history)
         total = max(0.0, min(1.0, base_total + t_bonus + len_pen))
@@ -807,6 +988,7 @@ class RewardEngine:
             det["schema_errors"] = schema_errors[:5]
         return RewardBreakdown(
             total=total,
+            base_total=base_total,
             format_reward=schema_fmt_r,
             text_reward=text_reward,
             geometry_reward=geom_reward,
@@ -866,7 +1048,7 @@ class RewardEngine:
         kind = vqa.get("kind", "text")
         ans = str(vqa.get("answer", ""))
         pred = _norm_str(prediction)
-        pred_clean = pred.strip(" \"'`.,")
+        pred_clean = pred.strip(" \"'`.,!?;:")
 
         r = 0.0
         fmt_r = 1.0 if pred_clean else 0.0
@@ -874,11 +1056,9 @@ class RewardEngine:
         extra_det: dict[str, Any] = {}
 
         if kind == "yes_no":
-            low = pred_clean.lower()
-            if low.startswith("yes"):
-                r = 1.0 if ans.lower() == "yes" else 0.0
-            elif low.startswith("no"):
-                r = 1.0 if ans.lower() == "no" else 0.0
+            m = _YES_NO_RE.match(pred_clean)
+            if m:
+                r = 1.0 if m.group(1).lower() == ans.lower() else 0.0
 
         elif kind == "int":
             m = re.search(r"-?\d+", pred_clean)
@@ -907,17 +1087,10 @@ class RewardEngine:
             r = 1.0 if pred_clean.lower() == ans.lower() else (0.5 if pred_clean.lower().split("-")[0] == ans.lower().split("-")[0] else 0.0)
 
         elif kind == "color":
-            m = re.search(r"#[0-9A-Fa-f]{6}", pred_clean)
-            if m:
-                r = _hex_color_sim(m.group(0), ans)
-            else:
-                fam = str(vqa.get("family", "")).lower()
-                r = 0.85 if fam and fam in pred_clean.lower() else 0.0
+            r = _score_color_answer(pred_clean, ans, str(vqa.get("family", "")))
 
         elif kind == "unanswerable":
-            low = pred_clean.lower()
-            abst_phrases = ("unanswerable", "not present", "not visible", "not shown", "not found", "cannot be determined", "none", "n/a")
-            r = 1.0 if any(p in low for p in abst_phrases) and len(low) <= 60 else 0.0
+            r = 1.0 if _ABSTENTION_EXACT_RE.match(pred_clean) else 0.0
 
         elif kind == "unanswerable_json":
             try:
@@ -948,8 +1121,7 @@ class RewardEngine:
                     pred_ans = pred_ans_raw.strip(" \"'`.,")
                     ak = vqa.get("answer_kind", "text")
                     if ak == "color":
-                        m = re.search(r"#[0-9A-Fa-f]{6}", pred_ans)
-                        ans_r = _hex_color_sim(m.group(0), ans) if m else (0.85 if str(vqa.get("family", "")).lower() in pred_ans.lower() else 0.0)
+                        ans_r = _score_color_answer(pred_ans, ans, str(vqa.get("family", "")))
                     else:
                         ans_raw = _norm_str(ans)
                         ans_r = max(_text_sim(pred_ans_raw, ans_raw), _text_sim(pred_ans, ans_raw.strip(" \"'`.,")))
@@ -1017,17 +1189,12 @@ class RewardEngine:
                     clean_txt = str(vqa.get("clean_text") or "")
                     draft_txt = str(vqa.get("draft_text") or "")
                     pr_txt = str(d.get("corrected_text") or "")
-                    final_sim = _text_sim(pr_txt, clean_txt)
                     if exp_status == "exact":
+                        final_sim = _text_sim(pr_txt, clean_txt)
                         r = 0.35 * status_ok + 0.65 * final_sim
                     else:
-                        # Score by relative error reduction over the noisy draft so echoing the draft
-                        # with status="corrected" cannot farm ~0.78 without actually fixing errors.
-                        draft_sim = _text_sim(draft_txt, clean_txt)
-                        draft_err = max(1e-6, 1.0 - draft_sim)
-                        final_err = max(0.0, 1.0 - final_sim)
-                        err_reduction = max(0.0, min(1.0, (draft_err - final_err) / draft_err))
-                        r = 0.15 * status_ok + 0.65 * err_reduction + (0.20 * final_sim if err_reduction > 1e-4 else 0.0)
+                        edit_fix, final_sim = _score_verify_correct_local(draft_txt, clean_txt, pr_txt)
+                        r = 0.15 * status_ok + 0.55 * edit_fix + (0.30 * final_sim if edit_fix > 0.05 else 0.0)
                     extra_det = {"status_ok": bool(status_ok), "final_sim": round(final_sim, 3)}
                 else:
                     fmt_r = 0.0
@@ -1057,6 +1224,7 @@ class RewardEngine:
         total = max(0.0, min(1.0, r + t_bonus + len_pen))
         return RewardBreakdown(
             total=total,
+            base_total=r,
             format_reward=fmt_r,
             geometry_reward=geom_r,
             vqa_reward=r,

@@ -123,10 +123,12 @@ def _extract_tool_calls(message: Mapping[str, Any]) -> list[ToolCall]:
 
 
 def shape_training_reward(rb: RewardBreakdown, scale: float = 2.0) -> float:
-    """Optional reward shaping matching VeriRead's Tinker adapter."""
-    shaped = float(rb.total)
-    if rb.format_reward >= 0.99 and rb.total >= 0.90:
-        shaped += 0.25
+    """Optional smooth convex reward sharpening matching VeriRead's Tinker adapter (no step cliffs)."""
+    r = float(rb.total)
+    if r < 0.0:
+        return float(r * scale)
+    rc = max(0.0, min(1.0, r))
+    shaped = 0.5 * rc + 0.5 * (rc * rc)
     return float(shaped * scale)
 
 
@@ -196,7 +198,7 @@ class AdaptiveTaskSampler:
         samples = list(dataset.samples)
         if not samples:
             raise ValueError("Training dataset is empty")
-        self._by_img_c = sorted(samples, key=lambda s: float(getattr(s, "image_complexity", 0.5)))
+        self._by_img_c = sorted(samples, key=lambda s: float(s.complexity.score))
         self._num_rows = max(1, int(num_rows))
         self.single_turn_prob = float(single_turn_prob)
         self.image_complexity_start = float(image_complexity_start)
@@ -764,8 +766,12 @@ def make_veriread_rollout_fn(
                 return None
 
             if parse_error:
-                rb = RewardBreakdown(total=-0.1)
-                reward_scalar = -0.1
+                rb = RewardBreakdown(total=-0.1, base_total=0.0)
+                reward_scalar = (
+                    shape_training_reward(rb, cfg.reward_scale)
+                    if (cfg.shape_reward and not evaluation)
+                    else -0.1
+                )
             else:
                 rb = reward_engine.score(
                     task,
@@ -807,6 +813,7 @@ def make_veriread_rollout_fn(
                     "output_format": task.output_format,
                     "code": task.code,
                     "raw_total": float(rb.total),
+                    "base_total": float(rb.base_total),
                     "format_reward": float(rb.format_reward),
                     "text_reward": float(rb.text_reward),
                     "geometry_reward": float(rb.geometry_reward),

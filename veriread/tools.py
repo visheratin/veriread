@@ -21,8 +21,8 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "function": {
             "name": "crop_zoom",
             "description": (
-                "Crop and zoom into a rectangular region of the original image to inspect small, blurry, "
-                "or dense text. Coordinates are normalized [0, 1000] (x0, y0 = top-left; x1, y1 = bottom-right)."
+                "Crop and zoom into a rectangular region of the current oriented full view (preserving prior rotate_view/flip_view until reset_view) "
+                "to inspect small, blurry, or dense text. Coordinates are normalized [0, 1000] (x0, y0 = top-left; x1, y1 = bottom-right)."
             ),
             "parameters": {
                 "type": "object",
@@ -73,7 +73,10 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "enhance_view",
-            "description": "Adjust contrast, sharpness, or invert colors on a region (or current view) to read low-contrast, backlit, or faded text.",
+            "description": (
+                "Adjust contrast, sharpness, or invert colors on a region of the current oriented view (or current crop) "
+                "to read low-contrast, backlit, or faded text."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -92,7 +95,7 @@ TOOL_SCHEMAS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "grid_overlay",
-            "description": "Overlay a labeled coordinate grid (0..1000) on the image to help measure exact bounding boxes or polygons.",
+            "description": "Overlay a labeled coordinate grid (0..1000) on the current oriented view to help measure exact bounding boxes or polygons.",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -304,15 +307,22 @@ class VisualToolExecutor:
         if max_orig_side and max(raw.size) > max_orig_side:
             raw.thumbnail((max_orig_side, max_orig_side), Image.LANCZOS)
         self._orig = transform_image(raw, image_transform)
+        self._oriented_base = self._orig
         self._current = self._orig
         self._canvas: Image.Image | None = None
+        self._rot_deg: float = 0.0
+        self._flip_h: bool = False
+        self._flip_v: bool = False
         self._seen_signatures: set[str] = set()
         self.history: list[ToolCallRecord] = []
 
     def _get_canvas(self, reset: bool = False) -> Image.Image:
         if reset or self._canvas is None:
-            self._canvas = self._orig.copy()
+            self._canvas = self._oriented_base.copy()
         return self._canvas
+
+    def _state_key(self) -> tuple[float, bool, bool]:
+        return (round(self._rot_deg % 360.0, 1), self._flip_h, self._flip_v)
 
     @property
     def orig_image(self) -> Image.Image:
@@ -328,7 +338,7 @@ class VisualToolExecutor:
         import math
         if not all(math.isfinite(v) for v in (x0, y0, x1, y1)):
             raise ValueError(f"Non-finite box coordinates: {(x0, y0, x1, y1)}")
-        target = im or self._orig
+        target = im or self._oriented_base
         W, H = target.size
         # Tool schemas always define normalized coordinates on the [0, 1000] grid
         nx0, ny0 = max(0.0, min(100.0, x0 / 10.0)), max(0.0, min(100.0, y0 / 10.0))
@@ -359,8 +369,10 @@ class VisualToolExecutor:
         ok: bool,
         turn: int,
         box_norm100: tuple[float, float, float, float] | None = None,
+        state_before: tuple[float, bool, bool] | None = None,
     ) -> ToolCallRecord:
-        sig = json.dumps({"n": name, "a": args}, sort_keys=True, default=str)
+        st = state_before if state_before is not None else self._state_key()
+        sig = json.dumps({"n": name, "a": args, "s": st}, sort_keys=True, default=str)
         is_dup = sig in self._seen_signatures
         self._seen_signatures.add(sig)
         rec = ToolCallRecord(
@@ -377,16 +389,17 @@ class VisualToolExecutor:
     def execute(self, call: ToolCall, turn: int = 0, encode_data_url: bool = True) -> ToolResult:
         name = call.name.strip()
         args = call.arguments if isinstance(call.arguments, dict) else {}
+        state_before = self._state_key()
         def _enc(im: Image.Image) -> str | None:
             return encode_pil_data_url(im) if encode_data_url else None
 
         try:
             if name == "crop_zoom":
                 (px0, py0, px1, py1), nbox = self._norm_box_to_px_and_norm100(
-                    float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"])
+                    float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"]), im=self._oriented_base
                 )
                 scale = max(1.0, min(4.0, float(args.get("scale", 2.0))))
-                crop = self._orig.crop((px0, py0, px1, py1))
+                crop = self._oriented_base.crop((px0, py0, px1, py1))
                 # Uniform scaling to preserve exact aspect ratio (never clamp width and height independently)
                 eff_scale = scale
                 max_dim = max(crop.width, crop.height)
@@ -396,7 +409,7 @@ class VisualToolExecutor:
                 nh = max(1, int(round(crop.height * eff_scale)))
                 zoomed = crop.resize((nw, nh), Image.LANCZOS)
                 self._current = zoomed
-                rec = self._record(name, args, True, turn, box_norm100=nbox)
+                rec = self._record(name, args, True, turn, box_norm100=nbox, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message=f"Cropped [{px0},{py0},{px1},{py1}] px and zoomed to {nw}x{nh}. Report final coordinates in the ORIGINAL full-image frame.",
@@ -412,7 +425,10 @@ class VisualToolExecutor:
                     raise ValueError(f"Non-finite angle_deg: {angle}")
                 rot = self._current.rotate(-angle, expand=True, resample=Image.BICUBIC)
                 self._current = rot
-                rec = self._record(name, args, True, turn)
+                self._oriented_base = self._oriented_base.rotate(-angle, expand=True, resample=Image.BICUBIC)
+                self._canvas = None
+                self._rot_deg = (self._rot_deg + angle) % 360.0
+                rec = self._record(name, args, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message=f"Rotated view clockwise by {angle:.1f} deg ({rot.width}x{rot.height}). Report final coordinates in the ORIGINAL image frame.",
@@ -425,11 +441,16 @@ class VisualToolExecutor:
                 direction = str(args.get("direction", "horizontal")).strip().lower()
                 if direction == "vertical":
                     flipped = ImageOps.flip(self._current)
+                    self._oriented_base = ImageOps.flip(self._oriented_base)
+                    self._flip_v = not self._flip_v
                 else:
                     direction = "horizontal"
                     flipped = ImageOps.mirror(self._current)
+                    self._oriented_base = ImageOps.mirror(self._oriented_base)
+                    self._flip_h = not self._flip_h
                 self._current = flipped
-                rec = self._record(name, {"direction": direction}, True, turn)
+                self._canvas = None
+                rec = self._record(name, {"direction": direction}, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message=f"Flipped view {direction}ly ({flipped.width}x{flipped.height}).",
@@ -442,9 +463,9 @@ class VisualToolExecutor:
                 nbox = None
                 if all(k in args for k in ("x0", "y0", "x1", "y1")):
                     (px0, py0, px1, py1), nbox = self._norm_box_to_px_and_norm100(
-                        float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"])
+                        float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"]), im=self._oriented_base
                     )
-                    im = self._orig.crop((px0, py0, px1, py1))
+                    im = self._oriented_base.crop((px0, py0, px1, py1))
                 else:
                     im = self._current.copy()
                 contrast = max(0.5, min(3.0, float(args.get("contrast", 1.6))))
@@ -454,7 +475,7 @@ class VisualToolExecutor:
                 if bool(args.get("invert", False)):
                     im = ImageOps.invert(im)
                 self._current = im
-                rec = self._record(name, args, True, turn, box_norm100=nbox)
+                rec = self._record(name, args, True, turn, box_norm100=nbox, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message=f"Enhanced view (contrast={contrast}, sharpness={sharpness}, invert={bool(args.get('invert', False))}).",
@@ -465,7 +486,7 @@ class VisualToolExecutor:
 
             if name == "grid_overlay":
                 step = max(50, min(500, int(args.get("step", 100))))
-                im = self._orig.copy()
+                im = self._oriented_base.copy()
                 if max(im.size) > 1400:
                     im.thumbnail((1400, 1400), Image.LANCZOS)
                 W, H = im.size
@@ -478,7 +499,7 @@ class VisualToolExecutor:
                     dr.text((x + 2, 2), str(g), fill=(255, 255, 0))
                     dr.text((2, y + 2), str(g), fill=(255, 255, 0))
                 self._current = im
-                rec = self._record(name, {"step": step}, True, turn)
+                rec = self._record(name, {"step": step}, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message=f"Overlaid 0..1000 coordinate grid (step={step}).",
@@ -502,7 +523,7 @@ class VisualToolExecutor:
                     draw.text((px0 + 3, max(0, py0 - 14)), label, fill=(255, 255, 255, 255))
                 self._canvas = overlay.convert("RGB")
                 self._current = self._canvas
-                rec = self._record(name, args, True, turn, box_norm100=nbox)
+                rec = self._record(name, args, True, turn, box_norm100=nbox, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message=f"Highlighted box [{px0},{py0},{px1},{py1}] px on scratchpad.",
@@ -534,7 +555,7 @@ class VisualToolExecutor:
                     dr.text((4, min(H - 16, y + 4)), f"y={int(round(pos))}", fill=rgb)
                 self._canvas = canvas
                 self._current = canvas
-                rec = self._record(name, {"orientation": orient, "pos": pos}, True, turn)
+                rec = self._record(name, {"orientation": orient, "pos": pos}, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message=f"Drew {orient} alignment ruler at {pos:.1f}.",
@@ -560,7 +581,7 @@ class VisualToolExecutor:
                 canvas.paste(region, (px0, py0))
                 self._canvas = canvas
                 self._current = canvas
-                rec = self._record(name, args, True, turn, box_norm100=nbox)
+                rec = self._record(name, args, True, turn, box_norm100=nbox, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message=f"Masked region [{px0},{py0},{px1},{py1}] px (mode={mode}).",
@@ -570,9 +591,13 @@ class VisualToolExecutor:
                 )
 
             if name == "reset_view":
+                self._oriented_base = self._orig
                 self._current = self._orig
                 self._canvas = None
-                rec = self._record(name, {}, True, turn)
+                self._rot_deg = 0.0
+                self._flip_h = False
+                self._flip_v = False
+                rec = self._record(name, {}, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,
                     message="Reset view and visual scratchpad to the initial image.",
@@ -581,7 +606,7 @@ class VisualToolExecutor:
                     record=rec,
                 )
 
-            rec = self._record(name, args, False, turn)
+            rec = self._record(name, args, False, turn, state_before=state_before)
             return ToolResult(
                 ok=False,
                 message=(
@@ -591,5 +616,5 @@ class VisualToolExecutor:
                 record=rec,
             )
         except Exception as e:
-            rec = self._record(name, args, False, turn)
+            rec = self._record(name, args, False, turn, state_before=state_before)
             return ToolResult(ok=False, message=f"Tool '{name}' failed: {e}", record=rec)

@@ -259,15 +259,11 @@ def _extract_thinking_content(message: dict[str, Any]) -> str:
 
 
 def shape_training_reward(r: float, scale: float = 2.0) -> float:
-    """Convex reward sharpening with high-accuracy threshold bonuses for stronger GRPO/CISPO contrast."""
+    """Smooth convex reward sharpening (no discontinuous threshold cliffs) matching Fireworks adapter."""
     if r < 0.0:
         return float(r * scale)
     rc = max(0.0, min(1.0, float(r)))
     shaped = 0.5 * rc + 0.5 * (rc * rc)
-    if rc >= 0.85:
-        shaped += 0.25
-    if rc >= 0.95:
-        shaped += 0.25
     return float(shaped * scale)
 
 
@@ -406,8 +402,9 @@ class OCRMessageEnv(MessageEnv):
         tool_calls = _extract_tinker_tool_calls(message) if self.enable_tools else []
         if unparsed and not tool_calls:
             self._done = True
+            err_reward = shape_training_reward(-0.1, scale=self.reward_scale) if self.shape_reward else -0.1
             return MessageStepResult(
-                reward=-0.1,
+                reward=float(err_reward),
                 episode_done=True,
                 next_messages=[],
                 metrics={"parse_error": 1.0, "turns_used": float(self._turn), "tool_calls_used": float(self._tool_calls_used)},
@@ -542,6 +539,7 @@ class OCRMessageEnv(MessageEnv):
             if self.shape_reward
             else float(rb.total)
         )
+        metrics["reward/base_total"] = float(rb.base_total)
         metrics["reward/shaped"] = float(step_reward)
         return MessageStepResult(
             reward=float(step_reward),

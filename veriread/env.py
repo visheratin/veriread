@@ -13,7 +13,7 @@ from .curriculum import CurriculumScheduler
 from .dataset import OCRDataset, OCRSample
 from .formats import OutputFormat
 from .rewards import RewardBreakdown, RewardEngine
-from .tasks import TaskGenerator, TaskSpec, TaskType
+from .tasks import TaskGenerator, TaskSpec, TaskType, sync_task_pixel_size
 from .tools import TOOL_SCHEMAS, TOOL_SYSTEM_PROMPT, VisualToolExecutor, encode_pil_data_url, parse_tool_calls
 
 
@@ -111,7 +111,12 @@ class MultiTurnOCREnv:
                 forced_format=output_format,
             )
 
-        self._executor = VisualToolExecutor(self._task.image_path, image_transform=self._task.image_transform)
+        self._executor = VisualToolExecutor(
+            self._task.image_path,
+            image_transform=self._task.image_transform,
+            max_orig_side=self.max_image_side,
+        )
+        self._task = sync_task_pixel_size(self._task, self._executor.orig_size)
         self._turn = 0
         self._tool_calls_used = 0
         self._done = False

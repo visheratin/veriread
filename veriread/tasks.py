@@ -1289,6 +1289,20 @@ class TaskGenerator:
         lines = [ln.text.strip() for _, _, ln in sample.annotation.all_lines() if ln.text.strip()]
         if not lines:
             return self._make_full_ocr(tid, sample, img_size, tc, rng, "plain_text", split=split)
+        # Cap draft length so verify/correct stays focused and avoids 4,000+ char single-typo cliffs
+        max_lines = 25
+        max_chars = 1500
+        if len(lines) > max_lines:
+            start = rng.randint(0, len(lines) - max_lines)
+            lines = lines[start : start + max_lines]
+        capped: list[str] = []
+        tot_chars = 0
+        for ln in lines:
+            if capped and tot_chars + len(ln) + 1 > max_chars:
+                break
+            capped.append(ln)
+            tot_chars += len(ln) + 1
+        lines = capped
         clean_text = "\n".join(lines)
         is_exact = rng.random() < 0.30
         if is_exact:
