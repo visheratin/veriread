@@ -1746,9 +1746,33 @@ def test_external_audit_probe_fixes(tmp_path: Path):
         task_id="t_red", sample_id="s1", code="A1", image_path="", image_size=(800, 600),
         task_type="vqa_attribute", output_format="vqa_short", prompt="?",
         image_complexity=0.5, task_complexity=0.5,
-        target_vqa={"kind": "color", "answer": "#FF0000", "family": "red"},
+        target_vqa={"kind": "color", "answer": "#CC0000", "family": "red"},
     )
     assert eng.score(sp_red, "#808080").total < 0.15
+    assert eng.score(sp_red, "#FF0000").total > eng.score(sp_red, "red").total >= 0.85
+    sp_blk = TaskSpec(
+        task_id="t_blk", sample_id="s1", code="A1", image_path="", image_size=(800, 600),
+        task_type="vqa_attribute", output_format="vqa_short", prompt="?",
+        image_complexity=0.5, task_complexity=0.5,
+        target_vqa={"kind": "color", "answer": "#000000", "family": "black"},
+    )
+    assert eng.score(sp_blk, "#1A1A1A").total > eng.score(sp_blk, "black").total >= 0.85
+
+    # 17. Echoing a short-cell table draft joined with spaces must NOT farm edit credit on ocr_verify_correct
+    tbl_clean = [f"{i:02d}" for i in range(10, 40)]
+    tbl_draft = list(tbl_clean)
+    tbl_draft[15] = "12"  # collides with existing "12" cell elsewhere in table
+    sp_tbl_vc = TaskSpec(
+        task_id="t_tbl_vc", sample_id="s1", code="A2", image_path="", image_size=(800, 600),
+        task_type="ocr_verify_correct", output_format="vqa_json", prompt="Verify",
+        image_complexity=0.5, task_complexity=0.7,
+        target_vqa={"kind": "verify_correct", "status": "corrected", "draft_text": "\n".join(tbl_draft), "clean_text": "\n".join(tbl_clean)},
+    )
+    rb_tbl_echo = eng.score(sp_tbl_vc, json.dumps({"status": "corrected", "corrected_text": " ".join(tbl_draft)}))
+    rb_tbl_fix = eng.score(sp_tbl_vc, json.dumps({"status": "corrected", "corrected_text": " ".join(tbl_clean)}))
+    assert rb_tbl_echo.total <= 0.16, rb_tbl_echo.to_dict()
+    assert rb_tbl_fix.total >= 0.95, rb_tbl_fix.to_dict()
+
     from veriread.adapters.tinker_adapter import OCRRLDatasetBuilder
     assert OCRRLDatasetBuilder(dataset_root="dummy").shape_reward is False
 

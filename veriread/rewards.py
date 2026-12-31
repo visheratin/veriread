@@ -708,13 +708,22 @@ _ABSTENTION_EXACT_RE = re.compile(
 
 
 def _score_color_answer(pred_clean: str, expected_hex: str, expected_family: str) -> float:
-    """Score color VQA while blocking multi-color enumeration hedging."""
+    """Score color VQA while blocking multi-color enumeration hedging and keeping same-family hex >= 0.85."""
+    fam = _COLOR_FAMILY_ALIASES.get(
+        (expected_family or "").strip().lower(),
+        (expected_family or "").strip().lower(),
+    )
+    if not fam and expected_hex:
+        fam = _COLOR_FAMILY_ALIASES.get(_color_family(expected_hex).lower(), _color_family(expected_hex).lower())
     hexes = list(dict.fromkeys(h.lower() for h in _HEX_RE.findall(pred_clean)))
     if hexes:
         if len(hexes) > 1:
             return 0.0
-        return _hex_color_sim(hexes[0], expected_hex)
-    fam = _COLOR_FAMILY_ALIASES.get((expected_family or "").strip().lower(), (expected_family or "").strip().lower())
+        hex_sim = _hex_color_sim(hexes[0], expected_hex)
+        pred_fam = _COLOR_FAMILY_ALIASES.get(_color_family(hexes[0]).lower(), _color_family(hexes[0]).lower())
+        if fam and pred_fam == fam:
+            return 0.85 + 0.15 * hex_sim
+        return hex_sim
     if not fam:
         return 0.0
     mentioned = {_COLOR_FAMILY_ALIASES[m.group(1).lower()] for m in _COLOR_WORD_RE.finditer(pred_clean)}
@@ -724,12 +733,17 @@ def _score_color_answer(pred_clean: str, expected_hex: str, expected_family: str
 
 
 def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> tuple[float, float]:
-    """Score edited lines locally so long pages don't create a 1-typo cliff while still blocking draft echoing."""
+    """Score edited lines locally so long pages don't create a 1-typo cliff while blocking draft echoing."""
     final_sim = _text_sim(pr_txt, clean_txt)
+    draft_compact = _norm_compact(draft_txt)
+    pr_compact = _norm_compact(pr_txt)
+    # Echoing the draft with any whitespace/line-break reformatting must never earn edit credit
+    if pr_compact == draft_compact:
+        return 0.0, final_sim
+
     draft_lines = draft_txt.splitlines()
     clean_lines = clean_txt.splitlines()
     pr_lines = pr_txt.splitlines()
-    pr_compact = _norm_compact(pr_txt)
 
     changed_indices = [
         i for i in range(min(len(draft_lines), len(clean_lines)))
@@ -741,12 +755,18 @@ def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> 
         for idx in changed_indices:
             d_ln = draft_lines[idx]
             c_ln = clean_lines[idx]
+            d_comp = _norm_compact(d_ln)
             c_comp = _norm_compact(c_ln)
             d_err = max(1e-6, 1.0 - _text_sim(d_ln, c_ln))
-            # Prefer aligned line index; if line breaks differ, check exact compact substring or nearby window
+            # Prefer aligned line index; if line breaks differ, require actual net replacement
+            # (corrected line count increased AND corrupted line count decreased) to block short-line collisions.
             if len(pr_lines) == len(clean_lines):
                 p_sim = _text_sim(pr_lines[idx], c_ln)
-            elif c_comp and c_comp in pr_compact:
+            elif (
+                c_comp
+                and pr_compact.count(c_comp) > draft_compact.count(c_comp)
+                and (not d_comp or pr_compact.count(d_comp) < draft_compact.count(d_comp))
+            ):
                 p_sim = 1.0
             else:
                 lo = max(0, idx - 3)
