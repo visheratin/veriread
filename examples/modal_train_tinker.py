@@ -562,7 +562,10 @@ def main(
     eval_thinking_effort: float = 0.9,
     adaptive_rebalance: bool = True,
     load_checkpoint_path: str = "",
+    seed: int = 0,
 ) -> None:
+    import zlib
+    eff_seed = int(seed) if int(seed) > 0 else ((zlib.crc32(run_name.encode("utf-8")) % 900_000) + 1000 if load_checkpoint_path else 42)
     if mode == "sync":
         res = sync_dataset.remote(codes=codes)
         print("Sync result:", res)
@@ -588,6 +591,7 @@ def main(
             training_efforts=training_efforts,
             eval_thinking_effort=eval_thinking_effort,
             adaptive_rebalance=False,
+            seed=eff_seed,
         )
         print("Smoke result:", res)
     elif mode == "train":
@@ -611,8 +615,9 @@ def main(
             eval_thinking_effort=eval_thinking_effort,
             adaptive_rebalance=adaptive_rebalance,
             load_checkpoint_path=load_checkpoint_path,
+            seed=eff_seed,
         )
-        print("Spawned detached Modal train job:", call.object_id)
+        print(f"Spawned detached Modal train job: {call.object_id} (seed={eff_seed})")
     elif mode == "sync_and_train":
         call = sync_and_train_rl.spawn(
             codes=codes,

@@ -448,13 +448,15 @@ def main(
     dcp_save_interval: int = 10,
     evaluation_interval: int = 25,
     eval_max_rows: int = 305,
-    seed: int = 42,
+    seed: int = 0,
     init_from_checkpoint: str = "",
     step_offset: int = 0,
     cleanup_session: bool = True,
 ) -> None:
+    import zlib
     if mode == "smoke":
         rname = run_name or "veriread-inkling2-small-fw-smoke"
+        eff_seed = int(seed) if int(seed) > 0 else 42
         res = train_fireworks_rl.remote(
             run_name=rname,
             base_model=base_model,
@@ -477,7 +479,7 @@ def main(
             max_turns=3,
             max_tool_calls=2,
             single_turn_prob=0.5,
-            seed=seed,
+            seed=eff_seed,
             cleanup_session=True,
         )
         print("Smoke result:", json.dumps(res, indent=2, default=str))
@@ -497,6 +499,7 @@ def main(
         print(f"Spawned detached base-eval call: {call.object_id} (run={rname})")
     elif mode == "train":
         rname = run_name or "veriread-inkling2-small-fw-free"
+        eff_seed = int(seed) if int(seed) > 0 else ((zlib.crc32(rname.encode("utf-8")) % 900_000) + 1000 if init_from_checkpoint else 42)
         call = train_fireworks_rl.spawn(
             run_name=rname,
             base_model=base_model,
@@ -518,11 +521,11 @@ def main(
             dcp_save_interval=dcp_save_interval,
             evaluation_interval=evaluation_interval,
             eval_max_rows=eval_max_rows,
-            seed=seed,
+            seed=eff_seed,
             init_from_checkpoint=init_from_checkpoint,
             step_offset=step_offset,
             cleanup_session=cleanup_session,
         )
-        print(f"Spawned detached training call: {call.object_id} (run={rname})")
+        print(f"Spawned detached training call: {call.object_id} (run={rname}, seed={eff_seed})")
     else:
         raise ValueError(f"Unknown mode {mode!r}; expected 'smoke', 'eval_base', or 'train'")
