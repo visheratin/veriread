@@ -1446,3 +1446,109 @@ def test_grounding_scale_clarity_and_grid_credit(tmp_path: Path):
     rb = eng.score(sp_canon, sp_canon.target_text or "", tool_calls_used=1, tool_history=[rec])
     assert rb.tool_bonus > 0.0, f"Expected positive grid_overlay credit on grounded_ocr, got {rb.to_dict()}"
 
+
+def test_batch_checkpoint_budget_and_tool_cap(tmp_path: Path, monkeypatch):
+    """Batch eval enforces max_tool_calls, stops cleanly at max_budget_usd saving checkpoint, and resumes from saved turn without re-running Turn 0."""
+    import importlib.util
+
+    ds = _make_sample_dataset(tmp_path)
+    sample = ds.get("A1__easy_1")
+    task = TaskGenerator(dataset=ds).generate(
+        sample, task_complexity=0.50, rng=random.Random(13), forced_task_type="full_ocr", forced_format="plain_text"
+    )
+
+    spec_mod = importlib.util.spec_from_file_location(
+        "eval_frontier_models_guard",
+        Path(__file__).resolve().parents[1] / "examples" / "eval_frontier_models.py",
+    )
+    assert spec_mod and spec_mod.loader
+    efm = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(efm)
+    monkeypatch.setenv("GEMINI_API_KEY_PAID", "fake-gem-key")
+
+    seen_turns: list[int] = []
+    seen_tools: list[bool] = []
+
+    def fake_gemini_batch(api_key, model, turn_idx, req_lines, poll_interval=1.0, adopt_batches=None, adopt_files=None, on_submitted=None):
+        seen_turns.append(turn_idx)
+        seen_tools.append("tools" in req_lines[0]["request"])
+        if on_submitted is not None:
+            on_submitted([f"batches/fake_t{turn_idx}"], [])
+        key = req_lines[0]["key"]
+        if turn_idx == 0:
+            # 1 tool call, costing (10000*4 + 5000*20)/1e6 * 0.5 = $0.070
+            return (
+                {
+                    key: {
+                        "usageMetadata": {"promptTokenCount": 10000, "candidatesTokenCount": 2000, "thoughtsTokenCount": 3000},
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{"functionCall": {"name": "grid_overlay", "args": {"step": 200}}}],
+                            }
+                        }],
+                    }
+                },
+                {},
+            )
+        # Turn 1: final answer
+        return (
+            {
+                key: {
+                    "usageMetadata": {"promptTokenCount": 12000, "candidatesTokenCount": 500, "thoughtsTokenCount": 500},
+                    "candidates": [{"content": {"role": "model", "parts": [{"text": task.target_text or ""}]}}],
+                }
+            },
+            {},
+        )
+
+    monkeypatch.setattr(efm, "_run_gemini_batch_turn", fake_gemini_batch)
+    out_p = tmp_path / "gemini-4-carbon.jsonl"
+
+    # Run 1: max_budget_usd=0.05 stops right after Turn 0 ($0.07 >= $0.05) and saves checkpoint at turn 1
+    rows1 = efm.run_batch_episodes(
+        specs=[task],
+        model="gemini-4-carbon",
+        provider="auto",
+        reasoning_effort="high",
+        max_turns=5,
+        max_tokens=16384,
+        enable_tools=True,
+        out_path=out_p,
+        poll_interval=0.01,
+        max_tool_calls=1,
+        max_budget_usd=0.05,
+    )
+    assert rows1 == []
+    assert seen_turns == [0]
+    ckpt_file = tmp_path / ".batch_state_gemini-4-carbon" / "batch_checkpoint.json"
+    assert ckpt_file.exists()
+    ck = json.loads(ckpt_file.read_text())
+    assert ck["turn_idx"] == 1
+    assert ck["active"][task.task_id]["prompt_tokens"] == 10000
+
+    # Run 2: resume with higher budget -> must start directly at turn 1 (NOT re-run turn 0),
+    # must drop tools because max_tool_calls=1 was already reached, and preserve cumulative cost!
+    rows2 = efm.run_batch_episodes(
+        specs=[task],
+        model="gemini-4-carbon",
+        provider="auto",
+        reasoning_effort="high",
+        max_turns=5,
+        max_tokens=16384,
+        enable_tools=True,
+        out_path=out_p,
+        poll_interval=0.01,
+        max_tool_calls=1,
+        max_budget_usd=10.0,
+    )
+    assert len(rows2) == 1
+    assert seen_turns == [0, 1], f"Should resume at turn 1 without re-running turn 0: {seen_turns}"
+    assert seen_tools == [True, False], f"Tools should be disabled once max_tool_calls=1 is reached: {seen_tools}"
+    # Cumulative tokens: prompt=22000, completion=6000 -> (22000*4 + 6000*20)/1e6 * 0.5 = $0.104
+    assert rows2[0]["prompt_tokens"] == 22000
+    assert rows2[0]["completion_tokens"] == 6000
+    assert abs(rows2[0]["cost_usd"] - 0.104) < 1e-6
+    assert not ckpt_file.exists()
+
+

@@ -732,32 +732,40 @@ def _run_openai_batch_turn(
     request_lines: list[dict[str, Any]],
     poll_interval: float,
     max_chunk_mb: int = 150,
+    adopt_batches: list[str] | None = None,
+    on_submitted: Any = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """Submit OpenAI /v1/responses batch(es) for one turn, poll until complete, return (responses, errors)."""
-    raw_lines = [(json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8") for r in request_lines]
-    chunks = _chunk_jsonl_lines(raw_lines, max_chunk_mb * 1024 * 1024)
+    """Submit (or adopt) OpenAI /v1/responses batch(es) for one turn, poll until complete, return (responses, errors)."""
     auth_hdr = {"Authorization": f"Bearer {api_key}"}
 
-    batch_ids: list[str] = []
-    for ci, chunk in enumerate(chunks):
-        fid = _openai_upload_batch_file(api_key, chunk, f"turn{turn_idx}_chunk{ci}.jsonl")
-        b_resp, _ = _http_json(
-            "https://api.openai.com/v1/batches",
-            method="POST",
-            headers={**auth_hdr, "Content-Type": "application/json"},
-            data=json.dumps({
-                "input_file_id": fid,
-                "endpoint": "/v1/responses",
-                "completion_window": "24h",
-            }).encode("utf-8"),
-        )
-        bid = str(b_resp["id"])
-        batch_ids.append(bid)
-        print(
-            f"  [openai-batch] turn={turn_idx} chunk={ci+1}/{len(chunks)} "
-            f"size={len(chunk)/1e6:.1f}MB batch_id={bid}",
-            flush=True,
-        )
+    if adopt_batches:
+        batch_ids = list(adopt_batches)
+        print(f"  [openai-batch] turn={turn_idx} adopting {len(batch_ids)} in-flight batch(es): {batch_ids}", flush=True)
+    else:
+        raw_lines = [(json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8") for r in request_lines]
+        chunks = _chunk_jsonl_lines(raw_lines, max_chunk_mb * 1024 * 1024)
+        batch_ids = []
+        for ci, chunk in enumerate(chunks):
+            fid = _openai_upload_batch_file(api_key, chunk, f"turn{turn_idx}_chunk{ci}.jsonl")
+            b_resp, _ = _http_json(
+                "https://api.openai.com/v1/batches",
+                method="POST",
+                headers={**auth_hdr, "Content-Type": "application/json"},
+                data=json.dumps({
+                    "input_file_id": fid,
+                    "endpoint": "/v1/responses",
+                    "completion_window": "24h",
+                }).encode("utf-8"),
+            )
+            bid = str(b_resp["id"])
+            batch_ids.append(bid)
+            print(
+                f"  [openai-batch] turn={turn_idx} chunk={ci+1}/{len(chunks)} "
+                f"size={len(chunk)/1e6:.1f}MB batch_id={bid}",
+                flush=True,
+            )
+        if on_submitted is not None:
+            on_submitted(batch_ids, [])
 
     pending = set(batch_ids)
     final_meta: dict[str, dict[str, Any]] = {}
@@ -883,36 +891,45 @@ def _run_gemini_batch_turn(
     request_lines: list[dict[str, Any]],
     poll_interval: float,
     max_chunk_mb: int = 1000,
+    adopt_batches: list[str] | None = None,
+    adopt_files: list[str] | None = None,
+    on_submitted: Any = None,
 ) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
-    """Submit Gemini batchGenerateContent job(s) for one turn (auto-chunked under 2GB limit), poll, return (responses, errors)."""
-    raw_lines = [(json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8") for r in request_lines]
-    chunks = _chunk_jsonl_lines(raw_lines, max_chunk_mb * 1024 * 1024)
-
-    batch_names: list[str] = []
-    uploaded_files: list[str] = []
-    for ci, chunk in enumerate(chunks):
-        file_name = _gemini_upload_batch_file(
-            api_key, chunk, f"veriread_t{turn_idx}_c{ci}_{uuid.uuid4().hex[:8]}"
-        )
-        uploaded_files.append(file_name)
-        create_resp, _ = _http_json(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:batchGenerateContent",
-            method="POST",
-            headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            data=json.dumps({
-                "batch": {
-                    "displayName": f"veriread-{model}-turn{turn_idx}-c{ci}",
-                    "inputConfig": {"fileName": file_name},
-                }
-            }).encode("utf-8"),
-        )
-        bname = str(create_resp["name"])
-        batch_names.append(bname)
-        print(
-            f"  [gemini-batch] turn={turn_idx} chunk={ci+1}/{len(chunks)} "
-            f"size={len(chunk)/1e6:.1f}MB job={bname}",
-            flush=True,
-        )
+    """Submit (or adopt) Gemini batchGenerateContent job(s) for one turn, poll, clean up files, return (responses, errors)."""
+    if adopt_batches:
+        batch_names = list(adopt_batches)
+        uploaded_files = list(adopt_files or [])
+        print(f"  [gemini-batch] turn={turn_idx} adopting {len(batch_names)} in-flight batch(es): {batch_names}", flush=True)
+    else:
+        raw_lines = [(json.dumps(r, ensure_ascii=False) + "\n").encode("utf-8") for r in request_lines]
+        chunks = _chunk_jsonl_lines(raw_lines, max_chunk_mb * 1024 * 1024)
+        batch_names = []
+        uploaded_files = []
+        for ci, chunk in enumerate(chunks):
+            file_name = _gemini_upload_batch_file(
+                api_key, chunk, f"veriread_t{turn_idx}_c{ci}_{uuid.uuid4().hex[:8]}"
+            )
+            uploaded_files.append(file_name)
+            create_resp, _ = _http_json(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:batchGenerateContent",
+                method="POST",
+                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                data=json.dumps({
+                    "batch": {
+                        "displayName": f"veriread-{model}-turn{turn_idx}-c{ci}",
+                        "inputConfig": {"fileName": file_name},
+                    }
+                }).encode("utf-8"),
+            )
+            bname = str(create_resp["name"])
+            batch_names.append(bname)
+            print(
+                f"  [gemini-batch] turn={turn_idx} chunk={ci+1}/{len(chunks)} "
+                f"size={len(chunk)/1e6:.1f}MB job={bname}",
+                flush=True,
+            )
+        if on_submitted is not None:
+            on_submitted(batch_names, uploaded_files)
 
     t0 = time.time()
     pending = set(batch_names)
@@ -1047,6 +1064,49 @@ def _finalize_episode_record(
     }
 
 
+def _compress_data_url_for_batch(data_url: str, max_side: int = 1280, quality: int = 82) -> str:
+    """Re-encode large PNG/high-res tool crops into compact JPEG data URLs to shrink batch uploads ~4-5x."""
+    if not data_url or "," not in data_url:
+        return data_url
+    try:
+        import base64
+        import io
+        from PIL import Image
+
+        header, b64 = data_url.split(",", 1)
+        raw = base64.b64decode(b64)
+        # Skip if already a compact JPEG under 200 KB
+        if "image/jpeg" in header and len(raw) < 200_000:
+            return data_url
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+        w, h = im.size
+        if max(w, h) > max_side:
+            scale = max_side / max(w, h)
+            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=quality, optimize=True)
+        return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+    except Exception:
+        return data_url
+
+
+def _estimate_batch_spend_usd(
+    model: str,
+    wire_model: str,
+    completed: list[dict[str, Any]],
+    active: dict[str, dict[str, Any]],
+    batch_discount: float = 0.5,
+) -> float:
+    """Compute true cumulative batch spend (finished + in-flight episodes) in USD."""
+    in_r, out_r = MODEL_PRICING.get(model, MODEL_PRICING.get(wire_model, (0.0, 0.0)))
+    spent = sum(float(r.get("cost_usd", 0.0)) for r in completed)
+    for st in active.values():
+        spent += (
+            (st.get("prompt_tokens", 0) * in_r + st.get("completion_tokens", 0) * out_r) / 1e6
+        ) * batch_discount
+    return spent
+
+
 def run_batch_episodes(
     specs: list[TaskSpec],
     model: str,
@@ -1057,12 +1117,19 @@ def run_batch_episodes(
     enable_tools: bool,
     out_path: Path,
     poll_interval: float = 15.0,
+    max_tool_calls: int = 8,
+    max_budget_usd: float = 0.0,
 ) -> list[dict[str, Any]]:
     """Run turn-by-turn synchronized Batch API evaluation (50% off) for OpenAI or Gemini.
 
-    Memory-efficient: never keeps PIL images or all 305 base64 payloads in RAM simultaneously;
-    replays lightweight tool actions on demand per episode and spools per-episode payloads to disk.
+    Crash-safe & cost-guarded:
+      - Persists `batch_checkpoint.json` (in-flight batch IDs, turn_idx, cumulative tokens, actions, traces)
+        so restarts adopt running batches and resume mid-episode with zero duplicate spend.
+      - Caps per-episode tool calls (`max_tool_calls`, default 8) to prevent penalized 20-call blowups.
+      - Enforces optional hard `--max-budget-usd` circuit breaker before submitting each turn.
     """
+    import inspect
+
     _, api_key, wire_model, resolved_provider = _resolve_endpoint(model, provider)
     if resolved_provider not in ("openai", "gemini"):
         raise ValueError(
@@ -1073,57 +1140,164 @@ def run_batch_episodes(
     slug = model.replace("/", "_").replace(":", "_")
     state_dir = out_path.parent / f".batch_state_{slug}"
     state_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = state_dir / "batch_checkpoint.json"
+    spec_by_id = {sp.task_id: sp for sp in specs}
+
+    # Load already-finished episode IDs so resumed runs never duplicate completed rows
+    done_ids: set[str] = set()
+    prior_completed: list[dict[str, Any]] = []
+    if out_path.exists():
+        for line in out_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rec = json.loads(line)
+                if not rec.get("error"):
+                    done_ids.add(rec["task_id"])
+                    prior_completed.append(rec)
+
+    def _save_checkpoint(
+        turn_idx: int,
+        active_map: dict[str, dict[str, Any]],
+        pending_batches: list[str] | None = None,
+        uploaded_files: list[str] | None = None,
+    ) -> None:
+        payload = {
+            "model": model,
+            "turn_idx": turn_idx,
+            "pending_batches": list(pending_batches or []),
+            "uploaded_files": list(uploaded_files or []),
+            "active": {
+                tid: {
+                    "payload_file": st["payload_file"].name,
+                    "system_prompt": st["system_prompt"],
+                    "past_actions": st["past_actions"],
+                    "turn_traces": st["turn_traces"],
+                    "prompt_tokens": int(st["prompt_tokens"]),
+                    "completion_tokens": int(st["completion_tokens"]),
+                    "tool_calls_used": int(st.get("tool_calls_used", 0)),
+                    "prev_response_id": st.get("prev_response_id"),
+                }
+                for tid, st in active_map.items()
+            },
+        }
+        tmp = ckpt_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(ckpt_path)
 
     active: dict[str, dict[str, Any]] = {}
-    for idx, sp in enumerate(specs):
-        env = MultiTurnOCREnv(
-            dataset=OCRDataset([]),
-            max_turns=max_turns,
-            enable_tools=enable_tools,
-            max_image_side=1600,
-        )
-        obs = env.reset(task_spec=sp)
-        payload_file = state_dir / f"{idx:04d}.json"
-        if resolved_provider == "openai":
-            init_payload: Any = [
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "input_text", "text": obs.user_prompt},
-                        {"type": "input_image", "image_url": obs.image_data_url},
-                    ],
+    start_turn = 0
+    adopt_batches: list[str] = []
+    adopt_files: list[str] = []
+
+    if ckpt_path.exists():
+        try:
+            ck = json.loads(ckpt_path.read_text(encoding="utf-8"))
+            start_turn = int(ck.get("turn_idx", 0))
+            adopt_batches = list(ck.get("pending_batches") or [])
+            adopt_files = list(ck.get("uploaded_files") or [])
+            for tid, meta in (ck.get("active") or {}).items():
+                if tid in done_ids or tid not in spec_by_id:
+                    continue
+                pf = state_dir / str(meta["payload_file"])
+                if not pf.exists():
+                    continue
+                active[tid] = {
+                    "spec": spec_by_id[tid],
+                    "system_prompt": meta["system_prompt"],
+                    "payload_file": pf,
+                    "past_actions": list(meta.get("past_actions") or []),
+                    "turn_traces": list(meta.get("turn_traces") or []),
+                    "prompt_tokens": int(meta.get("prompt_tokens", 0)),
+                    "completion_tokens": int(meta.get("completion_tokens", 0)),
+                    "tool_calls_used": int(meta.get("tool_calls_used", 0)),
+                    "prev_response_id": meta.get("prev_response_id"),
                 }
-            ]
-        else:
-            parts: list[dict[str, Any]] = [{"text": obs.user_prompt}]
-            if obs.image_data_url:
-                parts.append({"inlineData": _data_url_to_inline_data(obs.image_data_url)})
-            init_payload = [{"role": "user", "parts": parts}]
-        payload_file.write_text(json.dumps(init_payload, ensure_ascii=False), encoding="utf-8")
-        active[sp.task_id] = {
-            "spec": sp,
-            "system_prompt": obs.system_prompt,
-            "payload_file": payload_file,
-            "past_actions": [],
-            "turn_traces": [],
-            "prompt_tokens": 0,
-            "completion_tokens": 0,
-            "prev_response_id": None,
-        }
-        del env, obs, init_payload
-        if (idx + 1) % 50 == 0 or (idx + 1) == len(specs):
-            print(f"  [{model} batch] Prepared {idx+1}/{len(specs)} initial prompts ({time.time()-t0:.1f}s)", flush=True)
+            if active:
+                print(
+                    f"  [{model} batch] Resumed checkpoint at turn={start_turn} "
+                    f"({len(active)} active episodes, {len(adopt_batches)} in-flight batch(es))",
+                    flush=True,
+                )
+        except Exception as exc:
+            print(f"  [{model} batch] Warning: could not load checkpoint ({exc}); starting fresh.", flush=True)
+            active = {}
+            start_turn = 0
+            adopt_batches = []
+            adopt_files = []
+
+    if not active:
+        pending_specs = [sp for sp in specs if sp.task_id not in done_ids]
+        for idx, sp in enumerate(pending_specs):
+            env = MultiTurnOCREnv(
+                dataset=OCRDataset([]),
+                max_turns=max_turns,
+                enable_tools=enable_tools,
+                max_image_side=1600,
+            )
+            obs = env.reset(task_spec=sp)
+            payload_file = state_dir / f"{idx:04d}.json"
+            if resolved_provider == "openai":
+                init_payload: Any = [
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "input_text", "text": obs.user_prompt},
+                            {"type": "input_image", "image_url": obs.image_data_url},
+                        ],
+                    }
+                ]
+            else:
+                parts: list[dict[str, Any]] = [{"text": obs.user_prompt}]
+                if obs.image_data_url:
+                    img_u = _compress_data_url_for_batch(obs.image_data_url, max_side=1600, quality=85)
+                    parts.append({"inlineData": _data_url_to_inline_data(img_u)})
+                init_payload = [{"role": "user", "parts": parts}]
+            payload_file.write_text(json.dumps(init_payload, ensure_ascii=False), encoding="utf-8")
+            active[sp.task_id] = {
+                "spec": sp,
+                "system_prompt": obs.system_prompt,
+                "payload_file": payload_file,
+                "past_actions": [],
+                "turn_traces": [],
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "tool_calls_used": 0,
+                "prev_response_id": None,
+            }
+            del env, obs, init_payload
+            if (idx + 1) % 50 == 0 or (idx + 1) == len(pending_specs):
+                print(
+                    f"  [{model} batch] Prepared {idx+1}/{len(pending_specs)} initial prompts ({time.time()-t0:.1f}s)",
+                    flush=True,
+                )
+        if active:
+            _save_checkpoint(0, active)
 
     completed_records: list[dict[str, Any]] = []
     with out_path.open("a", encoding="utf-8") as fout:
-        for turn_idx in range(max_turns):
+        for turn_idx in range(start_turn, max_turns):
             if not active:
                 break
-            use_tools = TOOL_SCHEMAS if (enable_tools and turn_idx < max_turns - 1) else None
+
+            # Hard budget circuit breaker (only before submitting a NEW turn; always finish adopting an already-paid batch)
+            est_spent = _estimate_batch_spend_usd(model, wire_model, prior_completed + completed_records, active)
+            if max_budget_usd > 0.0 and est_spent >= max_budget_usd and not adopt_batches:
+                _save_checkpoint(turn_idx, active)
+                print(
+                    f"  [{model} batch] [BUDGET STOP] Cumulative spend ${est_spent:.2f} >= --max-budget-usd ${max_budget_usd:.2f}. "
+                    f"Saved checkpoint at turn {turn_idx} ({len(active)} active episodes). Stopping cleanly.",
+                    flush=True,
+                )
+                break
+
             print(
-                f"  [{model} batch] Turn {turn_idx}/{max_turns-1}: submitting {len(active)} active episodes...",
+                f"  [{model} batch] Turn {turn_idx}/{max_turns-1}: "
+                f"{'adopting' if adopt_batches else 'submitting'} {len(active)} active episodes "
+                f"(cum_spend=${est_spent:.2f})...",
                 flush=True,
             )
+
+            def _on_sub(bids: list[str], ufiles: list[str]) -> None:
+                _save_checkpoint(turn_idx, active, pending_batches=bids, uploaded_files=ufiles)
 
             if resolved_provider == "openai":
                 req_lines = [
@@ -1131,7 +1305,11 @@ def run_batch_episodes(
                         custom_id=tid,
                         model=wire_model,
                         inp=json.loads(st["payload_file"].read_text(encoding="utf-8")),
-                        tools=use_tools,
+                        tools=(
+                            TOOL_SCHEMAS
+                            if (enable_tools and turn_idx < max_turns - 1 and st.get("tool_calls_used", 0) < max_tool_calls)
+                            else None
+                        ),
                         reasoning_effort=reasoning_effort,
                         max_tokens=max_tokens,
                         previous_response_id=st["prev_response_id"],
@@ -1139,7 +1317,13 @@ def run_batch_episodes(
                     )
                     for tid, st in active.items()
                 ]
-                resps, errs = _run_openai_batch_turn(api_key, turn_idx, req_lines, poll_interval=poll_interval)
+                sig = inspect.signature(_run_openai_batch_turn)
+                kw: dict[str, Any] = {"poll_interval": poll_interval}
+                if "adopt_batches" in sig.parameters:
+                    kw["adopt_batches"] = adopt_batches or None
+                if "on_submitted" in sig.parameters:
+                    kw["on_submitted"] = _on_sub
+                resps, errs = _run_openai_batch_turn(api_key, turn_idx, req_lines, **kw)
                 del req_lines
             else:
                 req_lines = [
@@ -1147,16 +1331,29 @@ def run_batch_episodes(
                         key=tid,
                         contents=json.loads(st["payload_file"].read_text(encoding="utf-8")),
                         system_prompt=st["system_prompt"],
-                        tools=use_tools,
+                        tools=(
+                            TOOL_SCHEMAS
+                            if (enable_tools and turn_idx < max_turns - 1 and st.get("tool_calls_used", 0) < max_tool_calls)
+                            else None
+                        ),
                         reasoning_effort=reasoning_effort,
                         max_tokens=max_tokens,
                     )
                     for tid, st in active.items()
                 ]
-                resps, errs = _run_gemini_batch_turn(
-                    api_key, wire_model, turn_idx, req_lines, poll_interval=poll_interval
-                )
+                sig = inspect.signature(_run_gemini_batch_turn)
+                kw = {"poll_interval": poll_interval}
+                if "adopt_batches" in sig.parameters:
+                    kw["adopt_batches"] = adopt_batches or None
+                if "adopt_files" in sig.parameters:
+                    kw["adopt_files"] = adopt_files or None
+                if "on_submitted" in sig.parameters:
+                    kw["on_submitted"] = _on_sub
+                resps, errs = _run_gemini_batch_turn(api_key, wire_model, turn_idx, req_lines, **kw)
                 del req_lines
+
+            adopt_batches = []
+            adopt_files = []
 
             next_active: dict[str, dict[str, Any]] = {}
             finished_this_turn = 0
@@ -1210,6 +1407,7 @@ def run_batch_episodes(
                         env.step(prev_act)
                     step_res = env.step(action)
                     st["past_actions"].append(action)
+                    st["tool_calls_used"] = int(step_res.info.get("tool_calls_used", st.get("tool_calls_used", 0)))
                     fb_compact = [
                         {"name": fb.get("name"), "ok": fb.get("ok"), "message": fb.get("message")}
                         for fb in (step_res.observation.tool_feedback if step_res.observation else [])
@@ -1279,14 +1477,14 @@ def run_batch_episodes(
                         for tc in tool_calls:
                             tc_id = tc["id"]
                             fb = fb_by_id.get(tc_id)
-                            fb_msg = fb["message"] if fb else "Skipped (max 3 tool calls per turn)."
+                            fb_msg = fb["message"] if fb else "Skipped (max tool calls reached)."
                             next_items.append({
                                 "type": "function_call_output",
                                 "call_id": tc_id,
                                 "output": fb_msg,
                             })
                         img_parts = [
-                            {"type": "input_image", "image_url": fb["image_data_url"]}
+                            {"type": "input_image", "image_url": _compress_data_url_for_batch(fb["image_data_url"])}
                             for fb in next_obs.tool_feedback
                             if fb.get("image_data_url")
                         ]
@@ -1301,7 +1499,7 @@ def run_batch_episodes(
                         ]
                         for fb in next_obs.tool_feedback:
                             if fb.get("image_data_url"):
-                                ucontent.append({"type": "input_image", "image_url": fb["image_data_url"]})
+                                ucontent.append({"type": "input_image", "image_url": _compress_data_url_for_batch(fb["image_data_url"])})
                         next_items.append({"role": "user", "content": ucontent})
                     st["payload_file"].write_text(json.dumps(next_items, ensure_ascii=False), encoding="utf-8")
                 else:
@@ -1314,7 +1512,7 @@ def run_batch_episodes(
                         for tc in tool_calls:
                             tc_id = tc["id"]
                             fb = fb_by_id.get(tc_id)
-                            fb_msg = fb["message"] if fb else "Skipped (max 3 tool calls per turn)."
+                            fb_msg = fb["message"] if fb else "Skipped (max tool calls reached)."
                             fr: dict[str, Any] = {
                                 "name": tc["function"]["name"],
                                 "response": {"output": fb_msg},
@@ -1324,27 +1522,37 @@ def run_batch_episodes(
                             user_parts.append({"functionResponse": fr})
                         for fb in next_obs.tool_feedback:
                             if fb.get("image_data_url"):
-                                user_parts.append({"inlineData": _data_url_to_inline_data(fb["image_data_url"])})
+                                comp_u = _compress_data_url_for_batch(fb["image_data_url"], max_side=1280, quality=82)
+                                user_parts.append({"inlineData": _data_url_to_inline_data(comp_u)})
                         user_parts.append({"text": next_obs.user_prompt})
                     else:
                         fb_texts = [f"[{fb['name']}] {fb['message']}" for fb in next_obs.tool_feedback]
                         user_parts.append({"text": "\n".join(fb_texts) + "\n\n" + next_obs.user_prompt})
                         for fb in next_obs.tool_feedback:
                             if fb.get("image_data_url"):
-                                user_parts.append({"inlineData": _data_url_to_inline_data(fb["image_data_url"])})
+                                comp_u = _compress_data_url_for_batch(fb["image_data_url"], max_side=1280, quality=82)
+                                user_parts.append({"inlineData": _data_url_to_inline_data(comp_u)})
                     contents.append({"role": "user", "parts": user_parts})
                     st["payload_file"].write_text(json.dumps(contents, ensure_ascii=False), encoding="utf-8")
                 next_active[tid] = st
 
             active = next_active
+            if active:
+                _save_checkpoint(turn_idx + 1, active)
+            else:
+                ckpt_path.unlink(missing_ok=True)
+
+            cum_spent = _estimate_batch_spend_usd(model, wire_model, prior_completed + completed_records, active)
             s = summarize_results(completed_records) if completed_records else {"reward_total": 0.0, "n_err": 0, "cost_usd": 0.0}
             print(
                 f"  [{model} batch] After turn {turn_idx}: +{finished_this_turn} finished "
-                f"({len(completed_records)}/{len(specs)} done, {len(active)} continuing) "
-                f"total={s['reward_total']:.4f} err={s['n_err']} batch_cost=${s['cost_usd']:.2f}",
+                f"({len(prior_completed) + len(completed_records)}/{len(specs)} done, {len(active)} continuing) "
+                f"total={s['reward_total']:.4f} err={s['n_err']} cum_spend=${cum_spent:.2f}",
                 flush=True,
             )
 
+    if not active:
+        ckpt_path.unlink(missing_ok=True)
     return completed_records
 
 
@@ -1356,11 +1564,13 @@ def main() -> None:
     ap.add_argument("--provider", default="auto", choices=["auto", "openrouter"])
     ap.add_argument("--reasoning-effort", default="xhigh")
     ap.add_argument("--max-turns", type=int, default=5)
+    ap.add_argument("--max-tool-calls", type=int, default=8, help="Hard cap on tool calls per episode (matches RewardEngine penalty threshold)")
     ap.add_argument("--max-tokens", type=int, default=32768)
     ap.add_argument("--no-tools", action="store_true")
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--batch", action="store_true", help="Use turn-by-turn 50%-off Batch API (OpenAI & Gemini direct)")
     ap.add_argument("--batch-poll-interval", type=float, default=15.0, help="Seconds between Batch API status polls")
+    ap.add_argument("--max-budget-usd", type=float, default=0.0, help="Hard USD budget stop before submitting next batch turn (0 = unlimited)")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
@@ -1414,6 +1624,8 @@ def main() -> None:
                     enable_tools=not args.no_tools,
                     out_path=out_path,
                     poll_interval=args.batch_poll_interval,
+                    max_tool_calls=args.max_tool_calls,
+                    max_budget_usd=args.max_budget_usd,
                 )
                 done_rows.extend(batch_rows)
             else:
