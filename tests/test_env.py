@@ -1718,5 +1718,40 @@ def test_external_audit_probe_fixes(tmp_path: Path):
     bbox_poly = [Point(x=10, y=10), Point(x=90, y=10), Point(x=90, y=90), Point(x=10, y=90)]
     assert _raster_mask_iou([diag_poly], [bbox_poly]) < 0.55
 
+    # 13. Core env keeps native resolution for crop_zoom while syncing pixel task to max_image_side
+    assert env._executor is not None and env._executor.orig_size == (3200, 2400)
+    crop_res = env._executor.execute(ToolCall("crop_zoom", {"x0": 0, "y0": 0, "x1": 250, "y1": 250, "scale": 1.0}), turn=1, encode_data_url=False)
+    assert crop_res.image_size == (800, 600), f"Expected native-res quarter crop (800, 600), got {crop_res.image_size}"
+
+    # 14. ocr_verify_correct with space-joined single-line prediction does not crash or score 0
+    rb_joined = eng.score(sp_vc, json.dumps({"status": "corrected", "corrected_text": " ".join(clean_lines)}))
+    assert rb_joined.total >= 0.95 and rb_joined.format_reward == 1.0, rb_joined.to_dict()
+
+    # 15. Crop after 180-deg rotation on target text is unmapped back to task frame (not penalized as empty)
+    # Text sits at [10..40, 10..20] in task frame -> after rotate_view(180) it sits at [60..90, 80..90] -> 600..900, 800..900
+    ex_r180 = VisualToolExecutor(img_p)
+    ex_r180.execute(ToolCall("rotate_view", {"angle_deg": 180}), turn=1, encode_data_url=False)
+    ex_r180.execute(ToolCall("crop_zoom", {"x0": 600, "y0": 800, "x1": 900, "y1": 900, "scale": 1.0}), turn=2, encode_data_url=False)
+    rb_rcrop = eng.score(sp_rot180, "OPEN 24 HOURS\nFRESH COFFEE", tool_calls_used=2, tool_history=ex_r180.history)
+    assert rb_rcrop.details["empty_crops"] == 0 and rb_rcrop.details["grounded_hits"] == 1 and rb_rcrop.tool_bonus == 0.0, rb_rcrop.to_dict()
+
+    # 16. A4/A14/A19 manuscripts/maps get order-tolerant plain_text scoring; #808080 does not farm ~0.5 on red; Tinker shape_reward defaults False
+    sp_a4 = TaskSpec(
+        task_id="t_a4", sample_id="s1", code="A4", image_path="", image_size=(800, 600),
+        task_type="full_ocr", output_format="plain_text", prompt="Read",
+        image_complexity=0.8, task_complexity=0.5, target_annotation=b_ann,
+    )
+    assert eng.score(sp_a4, "FRESH COFFEE\nOPEN 24 HOURS").total >= 0.80
+    sp_red = TaskSpec(
+        task_id="t_red", sample_id="s1", code="A1", image_path="", image_size=(800, 600),
+        task_type="vqa_attribute", output_format="vqa_short", prompt="?",
+        image_complexity=0.5, task_complexity=0.5,
+        target_vqa={"kind": "color", "answer": "#FF0000", "family": "red"},
+    )
+    assert eng.score(sp_red, "#808080").total < 0.15
+    from veriread.adapters.tinker_adapter import OCRRLDatasetBuilder
+    assert OCRRLDatasetBuilder(dataset_root="dummy").shape_reward is False
+
+
 
 

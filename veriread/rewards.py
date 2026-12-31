@@ -141,7 +141,7 @@ def _text_sim(a: str, b: str) -> float:
 
 
 def _hex_color_sim(c1: str, c2: str) -> float:
-    """Perceptual RGB-weighted color similarity in [0, 1]."""
+    """Perceptual RGB-weighted color similarity in [0, 1] with tight falloff so constant #808080 cannot farm ~0.5."""
     try:
         h1, h2 = c1.lstrip("#"), c2.lstrip("#")
         r1, g1, b1 = int(h1[0:2], 16), int(h1[2:4], 16), int(h1[4:6], 16)
@@ -149,7 +149,7 @@ def _hex_color_sim(c1: str, c2: str) -> float:
         rmean = 0.5 * (r1 + r2)
         dr, dg, db = r1 - r2, g1 - g2, b1 - b2
         dist = math.sqrt((2 + rmean / 256) * dr * dr + 4 * dg * dg + (2 + (255 - rmean) / 256) * db * db)
-        return max(0.0, 1.0 - dist / 765.0)
+        return max(0.0, 1.0 - dist / 350.0)
     except Exception:
         return 0.0
 
@@ -498,6 +498,45 @@ def _score_unit_tests(prediction: str, unit_tests: dict[str, Any]) -> tuple[floa
     }
 
 
+def _unmap_box_from_view(
+    box: tuple[float, float, float, float],
+    orient_ops: list[tuple[str, Any]],
+) -> tuple[float, float, float, float]:
+    """Map a [0, 100] box from the current rotated/flipped view back to the initial task frame."""
+    if not orient_ops:
+        return box
+    x0, y0, x1, y1 = box
+    pts: list[tuple[float, float]] = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+    for op, arg in reversed(orient_ops):
+        if op == "flip":
+            if arg == "vertical":
+                pts = [(x, 100.0 - y) for x, y in pts]
+            else:
+                pts = [(100.0 - x, y) for x, y in pts]
+        elif op == "rotate":
+            ang = float(arg) % 360.0
+            if abs(ang) < 1e-6:
+                continue
+            elif abs(ang - 90.0) < 1e-6:
+                # Forward 90 CW: (x, y) -> (100 - y, x) => inverse: (u, v) -> (v, 100 - u)
+                pts = [(v, 100.0 - u) for u, v in pts]
+            elif abs(ang - 180.0) < 1e-6:
+                pts = [(100.0 - u, 100.0 - v) for u, v in pts]
+            elif abs(ang - 270.0) < 1e-6:
+                # Forward 270 CW: (x, y) -> (y, 100 - x) => inverse: (u, v) -> (100 - v, u)
+                pts = [(100.0 - v, u) for u, v in pts]
+            else:
+                rad = math.radians(-ang)
+                c, s = math.cos(rad), math.sin(rad)
+                pts = [
+                    (50.0 + (u - 50.0) * c - (v - 50.0) * s, 50.0 + (u - 50.0) * s + (v - 50.0) * c)
+                    for u, v in pts
+                ]
+    xs = [max(0.0, min(100.0, p[0])) for p in pts]
+    ys = [max(0.0, min(100.0, p[1])) for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
 def _compute_grounded_tool_bonus(
     task: TaskSpec,
     base_quality: float,
@@ -510,7 +549,8 @@ def _compute_grounded_tool_bonus(
       - Failed calls (-0.03), duplicate calls (-0.04), empty crops (-0.015), and excessive/spam
         calls incur penalties.
       - Cumulative orientation tracking: multiple rotate_view/flip_view calls compose so e.g.
-        two rotate_view(90) calls count as fixing a 180-deg rotation.
+        two rotate_view(90) calls count as fixing a 180-deg rotation, and subsequent crop boxes
+        are mapped back through the inverse rotation/flip before spatial intersection checks.
       - Auxiliary tools (enhance_view, grid_overlay, draw_ruler, mask_region) are capped at
         1 free call per tool type (max 2 total) so repeated aux spam is penalized.
     """
@@ -551,6 +591,7 @@ def _compute_grounded_tool_bonus(
     cum_rot = 0.0
     cum_hflip = False
     cum_vflip = False
+    orient_ops: list[tuple[str, Any]] = []
 
     tr_meta = TRANSFORM_METADATA.get(task.image_transform) if task.image_transform else None
 
@@ -569,9 +610,12 @@ def _compute_grounded_tool_bonus(
             cum_rot = 0.0
             cum_hflip = False
             cum_vflip = False
+            orient_ops.clear()
             continue
         if rec.name == "rotate_view":
-            cum_rot = (cum_rot + float(rec.arguments.get("angle_deg", 0.0))) % 360.0
+            ang = float(rec.arguments.get("angle_deg", 0.0))
+            cum_rot = (cum_rot + ang) % 360.0
+            orient_ops.append(("rotate", ang))
             if tr_meta and tr_meta["undo_tool"] == "rotate_view":
                 expected = float(tr_meta["undo_angle_deg"]) % 360.0
                 if not fixed_orientation:
@@ -584,7 +628,9 @@ def _compute_grounded_tool_bonus(
             if direction == "vertical":
                 cum_vflip = not cum_vflip
             else:
+                direction = "horizontal"
                 cum_hflip = not cum_hflip
+            orient_ops.append(("flip", direction))
             if tr_meta and tr_meta["undo_tool"] == "flip_view":
                 exp_dir = str(tr_meta["undo_direction"]).lower()
                 if not fixed_orientation:
@@ -593,9 +639,10 @@ def _compute_grounded_tool_bonus(
                         fixed_orientation = True
                 continue
 
-        # Check spatial box grounding (mask_region intentionally masks background/distractors)
+        # Check spatial box grounding (unmap box from active rotated/flipped view back to task frame)
         if rec.box_norm100 is not None and rec.name != "mask_region" and target_boxes:
-            if any(_boxes_intersect(rec.box_norm100, tb) for tb in target_boxes):
+            unmapped_box = _unmap_box_from_view(rec.box_norm100, orient_ops)
+            if any(_boxes_intersect(unmapped_box, tb) for tb in target_boxes):
                 grounded_hits += 1
             else:
                 empty_crops += 1
@@ -682,6 +729,7 @@ def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> 
     draft_lines = draft_txt.splitlines()
     clean_lines = clean_txt.splitlines()
     pr_lines = pr_txt.splitlines()
+    pr_compact = _norm_compact(pr_txt)
 
     changed_indices = [
         i for i in range(min(len(draft_lines), len(clean_lines)))
@@ -689,24 +737,31 @@ def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> 
     ]
     if len(draft_lines) == len(clean_lines) and changed_indices:
         line_fixes: list[float] = []
+        used_global_fallback = False
         for idx in changed_indices:
             d_ln = draft_lines[idx]
             c_ln = clean_lines[idx]
+            c_comp = _norm_compact(c_ln)
             d_err = max(1e-6, 1.0 - _text_sim(d_ln, c_ln))
-            # Prefer aligned line index; if line count drifted, match best nearby/global line
+            # Prefer aligned line index; if line breaks differ, check exact compact substring or nearby window
             if len(pr_lines) == len(clean_lines):
-                p_ln = pr_lines[idx]
-                p_sim = _text_sim(p_ln, c_ln)
-            elif pr_lines:
+                p_sim = _text_sim(pr_lines[idx], c_ln)
+            elif c_comp and c_comp in pr_compact:
+                p_sim = 1.0
+            else:
                 lo = max(0, idx - 3)
                 hi = min(len(pr_lines), idx + 4)
-                p_sim = max(_text_sim(pl, c_ln) for pl in pr_lines[lo:hi])
-            else:
-                p_sim = 0.0
+                window = pr_lines[lo:hi]
+                if window:
+                    p_sim = max(_text_sim(pl, c_ln) for pl in window)
+                else:
+                    used_global_fallback = True
+                    break
             p_err = max(0.0, 1.0 - p_sim)
             line_fixes.append(max(0.0, min(1.0, (d_err - p_err) / d_err)))
-        edit_fix = sum(line_fixes) / len(line_fixes)
-        return edit_fix, final_sim
+        if not used_global_fallback and line_fixes:
+            edit_fix = sum(line_fixes) / len(line_fixes)
+            return edit_fix, final_sim
 
     draft_sim = _text_sim(draft_txt, clean_txt)
     draft_err = max(1e-6, 1.0 - draft_sim)
@@ -851,11 +906,12 @@ class RewardEngine:
         denom = max(len(gt_lines), len(pr_lines))
         recall_f1 = (2.0 * len(matches) / (len(gt_lines) + len(pr_lines))) if (gt_lines or pr_lines) else 1.0
         matched_text_sim = (sum(m[3] for m in matches) / denom) if denom > 0 else 0.0
-        is_scene_text = (task.code or "").startswith(("B", "BI"))
+        code_str = task.code or ""
+        is_free_order = code_str.startswith(("B", "BI")) or code_str in ("A4", "A14", "A19")
         if task.output_format in ("plain_text", "markdown"):
-            if is_scene_text:
-                # Scene-text annotation reading order is often arbitrary; blend order-invariant line matching
-                # while keeping max with page_sim so reflowed in-order text still scores 1.0.
+            if is_free_order:
+                # Scene-text and archival manuscript/map annotation order is often arbitrary;
+                # blend order-invariant line matching while keeping max with page_sim for reflowed text.
                 text_reward = max(page_sim, 0.25 * page_sim + 0.75 * matched_text_sim)
             else:
                 # Free-flowing document prose should not penalize reflowing soft paragraph line breaks

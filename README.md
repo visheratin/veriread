@@ -9,7 +9,7 @@ Built for training and evaluating multimodal vision-language models (VLMs) with 
 ## Key Features
 
 - **100% Verifiable Rewards (No LLM-as-a-Judge):** Deterministic scoring across text fidelity (character edit similarity with `autojunk=False`), polygon/bbox IoU grounding, numeric/symbolic/table VQA, strict JSON-schema conformance, reading-order grouping, and fine-grained attributes (script, language, text type, color, legibility).
-- **Interactive Visual Inspection Tools:** Multi-turn episodes allow the model to crop & zoom at full native resolution, un-rotate or un-mirror orientation traps, boost contrast on faded scans, overlay coordinate grids/rulers, or highlight/mask regions — with grounded tool-use credit gated on answer quality.
+- **Interactive Visual Inspection Tools:** Multi-turn episodes allow the model to crop & zoom at full native resolution, un-rotate or un-mirror orientation traps, boost contrast on faded scans, overlay coordinate grids/rulers, or highlight/mask regions — with penalty-only tool hygiene (zero positive tool bonuses).
 - **Mixed Multi-Turn & Single-Turn Training:** Supports mixing multi-turn tool-assisted episodes (`enable_tools=True`, `max_turns=5`) with direct single-turn no-tool episodes (`single_turn_prob=0.30`, emphasizing Markdown/plain-text transcription and direct VQA) for stronger generalization to both agentic and single-pass OCR benchmarks.
 - **Two-Knob Category-Stratified Curriculum:** Smoothly schedules both `image_complexity` and `task_complexity` while sampling uniformly across all 61 visual categories to prevent majority-category skew.
 - **GRPO / CISPO RL Hygiene:** Includes optional smooth convex reward sharpening (`shape_training_reward`), near-constant dead-group suppression (`min_group_reward_std`), GT-aware repetition-loop detection, and unshaped `[0, 1]` evaluation metrics with separate `base_total`.
@@ -126,8 +126,8 @@ All spatial coordinates use a normalized `[0, 1000]` image frame:
 Each episode returns a decomposed `RewardBreakdown`:
 - `text_reward`: Normalized character edit similarity (`SequenceMatcher(..., autojunk=False)`, blending `85%` compact + `15%` cased/spaced fidelity across full-page and greedy line matches).
 - `geometry_reward`: Two-pass greedy-matched polygon/bbox IoU + high-resolution scanline mask IoU.
-- `vqa_reward`: Exact/numeric/set/grounded VQA verifier (smooth `0.50*ans + 0.35*geom + 0.15*sqrt(ans*geom)` for `vqa_grounded`; relative error reduction for `ocr_verify_correct`).
-- `format_reward`: Strict parser & JSON-Schema validator check (with `0.70` partial credit for minor numeric-bound overflows only).
+- `vqa_reward`: Exact/numeric/set/grounded VQA verifier (smooth `0.45*ans + 0.35*geom + 0.20*sqrt(ans*geom)` for `vqa_grounded`; local edited-line verification for `ocr_verify_correct`).
+- `format_reward`: Strict parser & JSON-Schema validator check (`0.70` partial credit for numeric-bound overflows, `0.35` for minor non-bounds schema errors when JSON parses cleanly).
 - `grouping_reward` & `attribute_reward`: Block-level grouping and metadata fidelity.
 - `tool_bonus`: Penalty-only tool hygiene (`<= 0`, zero positive tool bonuses) penalizing failed, duplicate, empty-crop, or excessive spam tool calls.
 - **Training Shaping (train-only):** optional `shape_training_reward` applies smooth convex sharpening (`0.5*r + 0.5*r^2`) scaled by `2.0` identically across Tinker and Fireworks adapters (disabled by default in current runs), while `min_group_reward_std` flattens dead near-constant groups for GRPO/CISPO. Eval always uses raw `[0, 1]` rewards and reports `base_total` (pure accuracy without tool penalties) alongside `total`.

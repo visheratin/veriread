@@ -936,7 +936,7 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
     max_turns: int = 9
     enable_tools: bool = True
     single_turn_prob: float = 0.30
-    shape_reward: bool = True
+    shape_reward: bool = False
     reward_scale: float = 2.0
     min_group_reward_std: float = 0.05
     max_image_side: int = 1600

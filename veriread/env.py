@@ -114,9 +114,14 @@ class MultiTurnOCREnv:
         self._executor = VisualToolExecutor(
             self._task.image_path,
             image_transform=self._task.image_transform,
-            max_orig_side=self.max_image_side,
         )
-        self._task = sync_task_pixel_size(self._task, self._executor.orig_size)
+        ow, oh = self._executor.orig_size
+        if max(ow, oh) > self.max_image_side:
+            sc = self.max_image_side / float(max(ow, oh))
+            sent_size = (max(1, int(round(ow * sc))), max(1, int(round(oh * sc))))
+        else:
+            sent_size = (ow, oh)
+        self._task = sync_task_pixel_size(self._task, sent_size)
         self._turn = 0
         self._tool_calls_used = 0
         self._done = False
