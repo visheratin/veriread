@@ -55,7 +55,7 @@ image = (
     )
     .pip_install(
         "tinker",
-        "tinker-cookbook",
+        "tinker-cookbook<0.9.0",
         "tml-renderers",
         "chz",
         "datasets>=2.20.0",
