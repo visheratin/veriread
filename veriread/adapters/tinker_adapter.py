@@ -1015,6 +1015,12 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
     max_train_lines: int | None = None
     adaptive_rebalance: bool = True
 
+    def get_renderer(self) -> Any:
+        """Return the underlying Tinker Renderer recorded with checkpoints (tinker-cookbook >= 0.9.0)."""
+        if not HAS_TINKER_COOKBOOK:
+            return None
+        return _build_base_tinker_renderer(self.model_name, renderer_name=self.renderer_name)
+
     async def __call__(self) -> tuple[OCRRLDataset, OCRRLDataset | None]:
         exclude_ids: set[str] | None = None
         if self.exclude_sample_ids_path and Path(self.exclude_sample_ids_path).exists():
