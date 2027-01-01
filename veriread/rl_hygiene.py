@@ -228,6 +228,51 @@ def compute_trajectory_hygiene(
     }
 
 
+WHOLE_IMAGE_GROUNDING_TASKS: frozenset[str] = frozenset(
+    {"grounded_ocr", "strict_schema_ocr", "filtered_ocr"}
+)
+
+
+def build_grounding_task_boosts(grounding_boost: float = 1.0) -> dict[str, float]:
+    """Return per-task sampling multipliers emphasizing whole-image grounding tasks."""
+    b = float(grounding_boost)
+    if b <= 1.0:
+        return {}
+    return {
+        "grounded_ocr": b,
+        "strict_schema_ocr": max(1.0, round(b * 0.85, 3)),
+    }
+
+
+def apply_tight_grounding_training_reward(
+    rb: Any,
+    task_type: str,
+    *,
+    tight_grounding_weight: float = 0.0,
+) -> float:
+    """Sharpen RL training reward on whole-image grounding tasks using convex, bloat-penalized per-line IoU.
+
+    Leaves eval `rb.total` / `rb.base_total` untouched so benchmark scores stay apples-to-apples comparable.
+    On whole-image geometry tasks (`grounded_ocr`, `strict_schema_ocr`, `filtered_ocr` with `tight_poly_iou`
+    in `rb.details`), blends `(1 - w) * base_total + w * tight_poly_iou` before applying tool/length penalties.
+    """
+    w = max(0.0, min(1.0, float(tight_grounding_weight)))
+    raw_total = float(getattr(rb, "total", 0.0))
+    if w <= 0.0 or task_type not in WHOLE_IMAGE_GROUNDING_TASKS:
+        return raw_total
+    det = getattr(rb, "details", None) or {}
+    if "tight_poly_iou" not in det:
+        return raw_total
+    base = max(0.0, min(1.0, float(getattr(rb, "base_total", raw_total))))
+    if base <= 0.0:
+        return max(0.0, min(1.0, raw_total))
+    tight_iou = max(0.0, min(1.0, float(det["tight_poly_iou"])))
+    blended_base = (1.0 - w) * base + w * tight_iou
+    tool_bonus = float(getattr(rb, "tool_bonus", 0.0))
+    len_pen = float(getattr(rb, "length_penalty", 0.0))
+    return max(0.0, min(1.0, blended_base + tool_bonus + len_pen))
+
+
 def _sync_chat_completion(
     api_url: str,
     api_key: str,

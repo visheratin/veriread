@@ -764,3 +764,82 @@ def test_eval_frontier_models_telemetry_and_reproduce_md_cli_flags() -> None:
                         f"REPRODUCE.md flag --{fl} ({py_param}) not in {script_rel} main({sorted(valid_params)})"
                     )
     assert matched_scripts == 3
+
+
+def test_tight_whole_image_grounding_training_shaping_and_boosts(tmp_path: Path) -> None:
+    """Whole-image tight grounding shaping sharpens high-IoU gradient & penalizes bloat while keeping eval total unchanged."""
+    from veriread.adapters.fireworks_adapter import AdaptiveTaskSampler
+    from veriread.rl_hygiene import apply_tight_grounding_training_reward, build_grounding_task_boosts
+    from veriread.schema import OCRAnnotation, Point, Text, TextLine
+    from veriread.tasks import TaskSpec
+
+    img_p = tmp_path / "doc.png"
+    Image.new("RGB", (400, 300), color=(255, 255, 255)).save(img_p)
+
+    gt_poly = [Point(x=10.0, y=20.0), Point(x=50.0, y=20.0), Point(x=50.0, y=24.0), Point(x=10.0, y=24.0)]
+    gt_ann = OCRAnnotation(objects=[Text(type="paragraph", lines=[TextLine(text="Hello World", polygon=gt_poly)])])
+    task = TaskSpec(
+        task_id="t_tight",
+        sample_id="s1",
+        code="A1",
+        image_path=str(img_p),
+        image_size=(400, 300),
+        task_type="grounded_ocr",
+        output_format="json_canonical",
+        prompt="Extract text and boxes.",
+        image_complexity=0.5,
+        task_complexity=0.8,
+        target_annotation=gt_ann,
+    )
+
+    def _pred_json(y0: float, y1: float, x0: float = 10.0, x1: float = 50.0) -> str:
+        return json.dumps({
+            "objects": [{
+                "type": "paragraph",
+                "lines": [{
+                    "text": "Hello World",
+                    "polygon": [{"x": x0, "y": y0}, {"x": x1, "y": y0}, {"x": x1, "y": y1}, {"x": x0, "y": y1}],
+                }],
+            }]
+        })
+
+    eng = RewardEngine()
+    # 1. Tight exact box (IoU=1.0)
+    rb_exact = eng.score(task, _pred_json(20.0, 24.0))
+    # 2. Vertically bloated loose box (2x tall, IoU=0.50)
+    rb_loose = eng.score(task, _pred_json(18.0, 26.0))
+    # 3. 10x scale bug (0-1000 instead of 0-100, IoU=0.0)
+    rb_scale = eng.score(task, _pred_json(200.0, 240.0, 100.0, 500.0))
+
+    assert rb_exact.details["tight_poly_iou"] == pytest.approx(1.0, abs=1e-3)
+    assert rb_loose.details["mean_poly_iou"] == pytest.approx(0.5, abs=0.02)
+    assert rb_loose.details["tight_poly_iou"] < 0.30  # convex + vertical bloat penalty
+    assert rb_loose.details["mean_bloat"] > 0.5
+    assert rb_scale.details["tight_poly_iou"] == 0.0
+
+    # Training reward creates a much stronger gap between loose and exact than raw eval total
+    raw_gap = rb_exact.total - rb_loose.total
+    train_exact = apply_tight_grounding_training_reward(rb_exact, "grounded_ocr", tight_grounding_weight=0.55)
+    train_loose = apply_tight_grounding_training_reward(rb_loose, "grounded_ocr", tight_grounding_weight=0.55)
+    train_scale = apply_tight_grounding_training_reward(rb_scale, "grounded_ocr", tight_grounding_weight=0.55)
+    assert (train_exact - train_loose) > raw_gap * 1.5
+    assert train_scale < rb_scale.total - 0.20
+
+    # Non-whole-image tasks (e.g. spot_text) are untouched by whole-image tight_grounding_weight
+    assert apply_tight_grounding_training_reward(rb_loose, "spot_text", tight_grounding_weight=0.55) == pytest.approx(rb_loose.total)
+    # Disabled weight (0.0) returns exact raw total
+    assert apply_tight_grounding_training_reward(rb_loose, "grounded_ocr", tight_grounding_weight=0.0) == pytest.approx(rb_loose.total)
+
+    # AdaptiveTaskSampler applies grounding boosts immediately at step 0 and preserves them after rebalance
+    ds = OCRDataset([_make_sample(tmp_path, name=f"s{i}", n_lines=4) for i in range(3)])
+    boosts = build_grounding_task_boosts(1.5)
+    assert boosts["grounded_ocr"] == pytest.approx(1.5)
+    assert boosts["strict_schema_ocr"] > 1.0
+    sampler = AdaptiveTaskSampler(ds, num_rows=10, task_type_boosts=boosts)
+    assert sampler.task_type_weights["grounded_ocr"] == pytest.approx(1.5)
+    sampler.update_from_eval(
+        {"grounded_ocr": [0.7, 0.7], "full_ocr": [0.7, 0.7]},
+        {"low": [0.7], "mid": [0.7], "high": [0.7], "hard": [0.7]},
+    )
+    assert sampler.task_type_weights["grounded_ocr"] > sampler.task_type_weights["full_ocr"] * 1.3
+

@@ -31,6 +31,7 @@ from ..curriculum import CurriculumScheduler
 from ..dataset import OCRDataset
 from ..env import load_eval_manifest
 from ..rewards import RewardEngine
+from ..rl_hygiene import apply_tight_grounding_training_reward, build_grounding_task_boosts
 from ..tasks import TaskGenerator, TaskSpec, sync_task_pixel_size
 from ..tools import TOOL_SCHEMAS, TOOL_SYSTEM_PROMPT, ToolCall, VisualToolExecutor, parse_tool_calls
 
@@ -288,6 +289,7 @@ class OCRMessageEnv(MessageEnv):
         transcript_log_path: str | None = None,
         shape_reward: bool = False,
         reward_scale: float = 2.0,
+        tight_grounding_weight: float = 0.0,
     ):
         self.task = task
         self.renderer = renderer
@@ -299,6 +301,7 @@ class OCRMessageEnv(MessageEnv):
         self.transcript_log_path = transcript_log_path
         self.shape_reward = bool(shape_reward)
         self.reward_scale = float(reward_scale)
+        self.tight_grounding_weight = max(0.0, min(1.0, float(tight_grounding_weight)))
 
         self._executor: VisualToolExecutor | None = None
         self._turn = 0
@@ -553,14 +556,23 @@ class OCRMessageEnv(MessageEnv):
             metrics["reward/text"] = float(rb.text_reward)
         if has_geom:
             metrics["reward/geometry"] = float(rb.geometry_reward)
+            if "tight_poly_iou" in rb.details:
+                metrics["reward/tight_poly_iou"] = float(rb.details["tight_poly_iou"])
+                metrics["reward/iou50"] = float(rb.details.get("iou50_rate", 0.0))
+                metrics["reward/iou75"] = float(rb.details.get("iou75_rate", 0.0))
         if has_grouping:
             metrics["reward/grouping"] = float(rb.grouping_reward)
         if has_attr:
             metrics["reward/attribute"] = float(rb.attribute_reward)
+        train_r = apply_tight_grounding_training_reward(
+            rb,
+            self.task.task_type,
+            tight_grounding_weight=self.tight_grounding_weight,
+        )
         step_reward = (
-            shape_training_reward(float(rb.total), scale=self.reward_scale)
+            shape_training_reward(float(train_r), scale=self.reward_scale)
             if self.shape_reward
-            else float(rb.total)
+            else float(train_r)
         )
         metrics["reward/base_total"] = float(rb.base_total)
         metrics["reward/shaped"] = float(step_reward)
@@ -600,6 +612,7 @@ class OCREnvGroupBuilder(EnvGroupBuilder):
     transcript_log_path: str | None = None
     shape_reward: bool = False
     reward_scale: float = 2.0
+    tight_grounding_weight: float = 0.0
     min_group_reward_std: float = 0.0
 
     def logging_tags(self) -> list[str]:
@@ -635,6 +648,7 @@ class OCREnvGroupBuilder(EnvGroupBuilder):
                 transcript_log_path=self.transcript_log_path,
                 shape_reward=self.shape_reward,
                 reward_scale=self.reward_scale,
+                tight_grounding_weight=self.tight_grounding_weight,
             )
             envs.append(
                 EnvFromMessageEnv(
@@ -713,6 +727,8 @@ class OCRRLDataset(RLDataset):
         single_turn_prob: float = 0.30,
         shape_reward: bool = False,
         reward_scale: float = 2.0,
+        tight_grounding_weight: float = 0.0,
+        grounding_boost: float = 1.0,
         min_group_reward_std: float = 0.0,
         max_image_side: int = 1600,
         max_tool_calls: int | None = 8,
@@ -742,6 +758,9 @@ class OCRRLDataset(RLDataset):
         self.single_turn_prob = max(0.0, min(1.0, float(single_turn_prob)))
         self.shape_reward = bool(shape_reward)
         self.reward_scale = float(reward_scale)
+        self.tight_grounding_weight = max(0.0, min(1.0, float(tight_grounding_weight)))
+        self.grounding_boost = max(1.0, float(grounding_boost))
+        self.task_type_boosts = build_grounding_task_boosts(self.grounding_boost)
         self.min_group_reward_std = max(0.0, float(min_group_reward_std))
         self.max_image_side = int(max_image_side)
         self.max_tool_calls = max_tool_calls
@@ -767,6 +786,7 @@ class OCRRLDataset(RLDataset):
                 num_rows=max(1, int(num_batches) * self.batch_size),
                 single_turn_prob=self.single_turn_prob,
                 negative_pool=self._task_gen.negative_pool,
+                task_type_boosts=self.task_type_boosts,
             )
 
         if self.frozen_specs is not None:
@@ -878,7 +898,12 @@ class OCRRLDataset(RLDataset):
             window=self.curriculum_window,
         )
 
-        task_type_weights = dict(self._adaptive.task_type_weights) if (self._adaptive_active and self._adaptive is not None) else None
+        if self._adaptive_active and self._adaptive is not None:
+            task_type_weights = dict(self._adaptive.task_type_weights)
+        elif self.task_type_boosts:
+            task_type_weights = dict(self.task_type_boosts)
+        else:
+            task_type_weights = None
         comp_buckets: list[tuple[str, float, float]] | None = None
         comp_weights: list[float] | None = None
         if self._adaptive_active and self._adaptive is not None:
@@ -940,6 +965,7 @@ class OCRRLDataset(RLDataset):
             transcript_log_path=self.transcript_log_path,
             shape_reward=self.shape_reward,
             reward_scale=self.reward_scale,
+            tight_grounding_weight=self.tight_grounding_weight,
             min_group_reward_std=self.min_group_reward_std,
         )
 
@@ -976,6 +1002,8 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
     single_turn_prob: float = 0.30
     shape_reward: bool = False
     reward_scale: float = 2.0
+    tight_grounding_weight: float = 0.0
+    grounding_boost: float = 1.0
     min_group_reward_std: float = 0.05
     max_image_side: int = 1600
     max_tool_calls: int | None = 8
@@ -1056,6 +1084,8 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
                 single_turn_prob=0.0,
                 shape_reward=False,
                 reward_scale=1.0,
+                tight_grounding_weight=0.0,
+                grounding_boost=1.0,
                 min_group_reward_std=0.0,
                 max_image_side=self.max_image_side,
                 max_tool_calls=self.max_tool_calls,
@@ -1086,6 +1116,8 @@ class OCRRLDatasetBuilder(RLDatasetBuilder):
             single_turn_prob=self.single_turn_prob,
             shape_reward=self.shape_reward,
             reward_scale=self.reward_scale,
+            tight_grounding_weight=self.tight_grounding_weight,
+            grounding_boost=self.grounding_boost,
             min_group_reward_std=self.min_group_reward_std,
             max_image_side=self.max_image_side,
             max_tool_calls=self.max_tool_calls,

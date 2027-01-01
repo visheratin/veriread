@@ -79,6 +79,35 @@ secrets = [
 ]
 
 
+def _is_free_tier_busy(exc: BaseException) -> bool:
+    """True for Fireworks' "one free-tier run at a time" error (e.g. after a Modal preemption restart)."""
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if type(exc).__name__ == "FreeTierError" or "free tier runs one training run" in str(exc):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
+def _run_with_free_tier_retry(fn, *, max_wait_s: float = 3 * 3600, sleep_s: float = 180.0):
+    """Retry ``fn`` while the previous (orphaned) free-tier run is still registered; re-raise anything else."""
+    deadline = time.time() + max_wait_s
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except BaseException as exc:  # noqa: BLE001
+            if not _is_free_tier_busy(exc) or time.time() + sleep_s > deadline:
+                raise
+            attempt += 1
+            print(
+                f"[fw-rl] FreeTierError (previous run still active); retry #{attempt} in {sleep_s:.0f}s",
+                flush=True,
+            )
+            time.sleep(sleep_s)
+
+
 def _delete_fw_session(api_key: str, session_name: str | None) -> None:
     if not session_name:
         return
@@ -135,6 +164,8 @@ def train_fireworks_rl(
     max_image_side: int = 1600,
     shape_reward: bool = False,
     reward_scale: float = 2.0,
+    tight_grounding_weight: float = 0.55,
+    grounding_boost: float = 1.5,
     seed: int = 42,
     init_from_checkpoint: str = "",
     step_offset: int = 0,
@@ -160,6 +191,7 @@ def train_fireworks_rl(
         make_veriread_evaluation_fn,
         make_veriread_rollout_fn,
     )
+    from veriread.rl_hygiene import build_grounding_task_boosts
 
     api_key = os.environ["FIREWORKS_API_KEY"]
     log_dir = Path(f"/runs/{run_name}")
@@ -222,15 +254,18 @@ def train_fireworks_rl(
             if not Path(sp.image_path).exists() and sp.sample_id in test_lookup:
                 sp.image_path = test_lookup[sp.sample_id]
 
+    task_boosts = build_grounding_task_boosts(grounding_boost)
     adaptive_sampler = AdaptiveTaskSampler(
         ds,
         num_rows=num_train_rows,
         single_turn_prob=single_turn_prob,
+        task_type_boosts=task_boosts,
     )
     train_rows = build_veriread_train_slots(num_rows=num_train_rows, seed=seed)
     print(
         f"[fw-rl] Prepared {len(train_rows)} adaptive train slots, {len(eval_rows)} eval tasks "
-        f"(model={base_model}, renderer={renderer_name}, tier={training_tier}, adaptive_rebalance=True)",
+        f"(model={base_model}, renderer={renderer_name}, tier={training_tier}, adaptive_rebalance=True, "
+        f"tight_grounding_weight={tight_grounding_weight}, grounding_boost={grounding_boost})",
         flush=True,
     )
 
@@ -244,6 +279,7 @@ def train_fireworks_rl(
         max_prompt_tokens=max_seq_len,
         shape_reward=shape_reward,
         reward_scale=reward_scale,
+        tight_grounding_weight=tight_grounding_weight,
         eval_max_completion_tokens=eval_max_completion_tokens,
         eval_transcript_log_path=str(log_dir / "eval_transcripts.jsonl"),
     )
@@ -297,7 +333,8 @@ def train_fireworks_rl(
     )
     result: dict[str, Any] = {}
     try:
-        result = async_rl_loop_serverless.main(
+        result = _run_with_free_tier_retry(
+            lambda: async_rl_loop_serverless.main(
             cfg,
             rollout_fn_factory=functools.partial(
                 make_veriread_rollout_fn, cfg=vr_cfg, adaptive_sampler=adaptive_sampler
@@ -316,6 +353,7 @@ def train_fireworks_rl(
             ),
             evaluation_interval=max(1, loop_eval_interval),
             rows=train_rows,
+            )
         )
         (log_dir / "result.json").write_text(json.dumps(result, indent=2, default=str) + "\n")
         print(f"[fw-rl] Finished: {json.dumps(result, default=str)}", flush=True)
@@ -503,6 +541,8 @@ def main(
     max_turns: int = 9,
     max_tool_calls: int = 8,
     single_turn_prob: float = 0.30,
+    tight_grounding_weight: float = 0.55,
+    grounding_boost: float = 1.5,
     lora_rank: int = 32,
     learning_rate: float = 5e-5,
     dcp_save_interval: int = 10,
@@ -540,6 +580,8 @@ def main(
             max_turns=3,
             max_tool_calls=2,
             single_turn_prob=0.5,
+            tight_grounding_weight=tight_grounding_weight,
+            grounding_boost=grounding_boost,
             seed=eff_seed,
             cleanup_session=True,
         )
@@ -579,6 +621,8 @@ def main(
             max_turns=max_turns,
             max_tool_calls=max_tool_calls,
             single_turn_prob=single_turn_prob,
+            tight_grounding_weight=tight_grounding_weight,
+            grounding_boost=grounding_boost,
             lora_rank=lora_rank,
             lora_alpha=lora_rank,
             learning_rate=learning_rate,
@@ -590,6 +634,9 @@ def main(
             step_offset=step_offset,
             cleanup_session=cleanup_session,
         )
-        print(f"Spawned detached training call: {call.object_id} (run={rname}, seed={eff_seed})")
+        print(
+            f"Spawned detached training call: {call.object_id} "
+            f"(run={rname}, seed={eff_seed}, tight_grounding_weight={tight_grounding_weight}, grounding_boost={grounding_boost})"
+        )
     else:
         raise ValueError(f"Unknown mode {mode!r}; expected 'smoke', 'eval_base', or 'train'")

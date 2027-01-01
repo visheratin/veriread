@@ -209,6 +209,8 @@ def train_rl(
     single_turn_prob: float = 0.30,
     shape_reward: bool = False,
     reward_scale: float = 1.0,
+    tight_grounding_weight: float = 0.55,
+    grounding_boost: float = 1.5,
     min_group_reward_std: float = 0.0,
     image_complexity_start: float = 0.35,
     image_complexity_end: float = 0.88,
@@ -294,6 +296,8 @@ def train_rl(
         single_turn_prob=single_turn_prob,
         shape_reward=shape_reward,
         reward_scale=reward_scale,
+        tight_grounding_weight=tight_grounding_weight,
+        grounding_boost=grounding_boost,
         min_group_reward_std=min_group_reward_std,
         quality_flags_path=quality_flags,
         exclude_sample_ids_path=exclude_ids_path,
@@ -585,6 +589,8 @@ def main(
     max_tool_calls: int = 8,
     single_turn_prob: float = 0.30,
     shape_reward: bool = False,
+    tight_grounding_weight: float = 0.55,
+    grounding_boost: float = 1.5,
     thinking_effort: float = 0.9,
     training_efforts: str = "0.9",
     eval_thinking_effort: float = 0.9,
@@ -614,6 +620,8 @@ def main(
             max_tool_calls=3,
             single_turn_prob=single_turn_prob,
             shape_reward=shape_reward,
+            tight_grounding_weight=tight_grounding_weight,
+            grounding_boost=grounding_boost,
             save_every=2,
             eval_every=0,
             use_eval_manifest=False,
@@ -642,6 +650,8 @@ def main(
             max_tool_calls=max_tool_calls,
             single_turn_prob=single_turn_prob,
             shape_reward=shape_reward,
+            tight_grounding_weight=tight_grounding_weight,
+            grounding_boost=grounding_boost,
             thinking_effort=thinking_effort,
             training_efforts=training_efforts,
             eval_thinking_effort=eval_thinking_effort,
@@ -649,7 +659,10 @@ def main(
             load_checkpoint_path=load_checkpoint_path,
             seed=eff_seed,
         )
-        print(f"Spawned detached Modal train job: {call.object_id} (seed={eff_seed})")
+        print(
+            f"Spawned detached Modal train job: {call.object_id} "
+            f"(seed={eff_seed}, tight_grounding_weight={tight_grounding_weight}, grounding_boost={grounding_boost})"
+        )
     elif mode == "sync_and_train":
         call = sync_and_train_rl.spawn(
             codes=codes,

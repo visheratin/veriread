@@ -993,9 +993,49 @@ class RewardEngine:
         geom_reward = 0.0
         mask_iou = 0.0
         mean_poly_iou = 0.0
+        tight_poly_iou = 0.0
+        iou50_rate = 0.0
+        iou75_rate = 0.0
+        mean_bloat = 0.0
         if has_geom:
+            def _pair_tight_terms(
+                matched_pairs: list[tuple[tuple[float, float, float, float] | None, tuple[float, float, float, float] | None, float]],
+                pair_denom: int,
+            ) -> tuple[float, float, float, float]:
+                if pair_denom <= 0 or not matched_pairs:
+                    return 0.0, 0.0, 0.0, 0.0
+                t_sum = 0.0
+                c50 = 0
+                c75 = 0
+                bloats: list[float] = []
+                for gbb, pbb, iou_v in matched_pairs:
+                    iv = max(0.0, min(1.0, float(iou_v)))
+                    if iv >= 0.50:
+                        c50 += 1
+                    if iv >= 0.75:
+                        c75 += 1
+                    convex_iou = 0.30 * iv + 0.70 * (iv * iv)
+                    bloat = 0.0
+                    if iv > 0.05 and gbb is not None and pbb is not None:
+                        gw = max(1e-6, gbb[2] - gbb[0])
+                        gh = max(1e-6, gbb[3] - gbb[1])
+                        pw = max(1e-6, pbb[2] - pbb[0])
+                        ph = max(1e-6, pbb[3] - pbb[1])
+                        # Penalize vertical/horizontal box padding bloat (especially vertical H_R > 1.10)
+                        bloat = min(1.0, max(0.0, (ph / gh) - 1.10) + 0.5 * max(0.0, (pw / gw) - 1.10))
+                        bloats.append(bloat)
+                    bloat_factor = max(0.5, 1.0 - 0.25 * bloat)
+                    t_sum += convex_iou * bloat_factor
+                return (
+                    t_sum / pair_denom,
+                    c50 / pair_denom,
+                    c75 / pair_denom,
+                    (sum(bloats) / len(bloats)) if bloats else 0.0,
+                )
+
             if task.output_format == "json_blocks":
                 gt_bpolys = []
+                gt_bb_list = []
                 for o in gt_ann.objects:
                     pts = [
                         pt
@@ -1005,18 +1045,22 @@ class RewardEngine:
                     ]
                     bb = polygon_to_bbox(pts)
                     if bb:
+                        gt_bb_list.append(bb)
                         gt_bpolys.append([Point(x=bb[0], y=bb[1]), Point(x=bb[2], y=bb[1]), Point(x=bb[2], y=bb[3]), Point(x=bb[0], y=bb[3])])
                 pr_bpolys = []
+                pr_bb_list = []
                 for o in pred_ann.objects:
                     pts = [pt for ln in o.lines for pt in (ln.polygon or [])]
                     bb = polygon_to_bbox(pts)
                     if bb:
+                        pr_bb_list.append(bb)
                         pr_bpolys.append([Point(x=bb[0], y=bb[1]), Point(x=bb[2], y=bb[1]), Point(x=bb[2], y=bb[3]), Point(x=bb[0], y=bb[3])])
                 mask_iou = _raster_mask_iou(gt_bpolys, pr_bpolys)
                 if gt_bpolys and pr_bpolys:
                     used = set()
                     ious = []
-                    for gp in gt_bpolys:
+                    block_pairs = []
+                    for gi_b, gp in enumerate(gt_bpolys):
                         best_j, best_v = -1, 0.0
                         for j, pp in enumerate(pr_bpolys):
                             if j in used:
@@ -1027,13 +1071,25 @@ class RewardEngine:
                         if best_j >= 0:
                             used.add(best_j)
                             ious.append(best_v)
-                    mean_poly_iou = sum(ious) / max(len(gt_bpolys), len(pr_bpolys))
+                            block_pairs.append((gt_bb_list[gi_b], pr_bb_list[best_j], best_v))
+                    b_denom = max(len(gt_bpolys), len(pr_bpolys))
+                    mean_poly_iou = sum(ious) / b_denom
+                    tight_poly_iou, iou50_rate, iou75_rate, mean_bloat = _pair_tight_terms(block_pairs, b_denom)
                 geom_reward = 0.75 * mean_poly_iou + 0.25 * mask_iou
             else:
                 gt_polys = [ln.polygon for _, _, ln in gt_lines if ln.polygon]
                 pr_polys = [ln.polygon for _, _, ln in pr_lines if ln.polygon]
                 mask_iou = _raster_mask_iou(gt_polys, pr_polys, use_bbox_only=use_bbox_only)
                 mean_poly_iou = (sum(m[2] for m in matches) / denom) if denom > 0 else 0.0
+                line_pairs = [
+                    (
+                        polygon_to_bbox(gt_lines[gi][2].polygon or []),
+                        polygon_to_bbox(pr_lines[pi][2].polygon or []),
+                        iv,
+                    )
+                    for gi, pi, iv, _ in matches
+                ]
+                tight_poly_iou, iou50_rate, iou75_rate, mean_bloat = _pair_tight_terms(line_pairs, denom)
                 geom_reward = 0.75 * mean_poly_iou + 0.25 * mask_iou
 
         # Grouping & attributes
@@ -1099,6 +1155,11 @@ class RewardEngine:
             **unit_det,
             **t_det,
         }
+        if has_geom:
+            det["tight_poly_iou"] = round(tight_poly_iou, 4)
+            det["iou50_rate"] = round(iou50_rate, 3)
+            det["iou75_rate"] = round(iou75_rate, 3)
+            det["mean_bloat"] = round(mean_bloat, 3)
         if schema_errors:
             det["schema_errors"] = schema_errors[:5]
         return RewardBreakdown(

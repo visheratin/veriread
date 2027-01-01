@@ -28,6 +28,7 @@ from veriread.curriculum import CurriculumScheduler
 from veriread.dataset import OCRDataset
 from veriread.env import load_eval_manifest
 from veriread.rewards import RewardBreakdown, RewardEngine
+from veriread.rl_hygiene import apply_tight_grounding_training_reward
 from veriread.tasks import NegativeLinePool, TaskGenerator, TaskSpec, sync_task_pixel_size
 from veriread.tools import TOOL_SCHEMAS, TOOL_SYSTEM_PROMPT, ToolCall, VisualToolExecutor, parse_tool_calls
 
@@ -145,6 +146,7 @@ class FireworksVeriReadConfig:
     filter_truncated_rollouts: bool = False
     shape_reward: bool = False
     reward_scale: float = 2.0
+    tight_grounding_weight: float = 0.0
     eval_temperature: float = 0.7
     eval_max_completion_tokens: int = 8192
     eval_transcript_log_path: str | None = None
@@ -195,6 +197,7 @@ class AdaptiveTaskSampler:
         min_weight: float = 0.15,
         max_weight: float = 3.5,
         negative_pool: NegativeLinePool | None = None,
+        task_type_boosts: Mapping[str, float] | None = None,
     ) -> None:
         samples = list(dataset.samples)
         if not samples:
@@ -211,10 +214,16 @@ class AdaptiveTaskSampler:
         self.prior_n = float(prior_n)
         self.min_weight = float(min_weight)
         self.max_weight = float(max_weight)
+        self.task_type_boosts: dict[str, float] = {
+            str(k): max(0.1, float(v)) for k, v in (task_type_boosts or {}).items()
+        }
         self.gen = TaskGenerator(dataset=dataset, negative_pool=negative_pool, prompt_split="train")
 
         self._lock = threading.Lock()
-        self.task_type_weights: dict[str, float] = {}
+        self.task_type_weights: dict[str, float] = {
+            t: min(self.max_weight, max(self.min_weight, b))
+            for t, b in self.task_type_boosts.items()
+        }
         self.complexity_probs: dict[str, float] = {
             "low": 0.15,
             "mid": 0.30,
@@ -244,9 +253,15 @@ class AdaptiveTaskSampler:
 
         mean_rw = sum(raw_task_w.values()) / max(1, len(raw_task_w))
         new_task_w = {
-            t: min(self.max_weight, max(self.min_weight, w / max(1e-9, mean_rw)))
+            t: min(
+                self.max_weight,
+                max(self.min_weight, (w / max(1e-9, mean_rw)) * self.task_type_boosts.get(t, 1.0)),
+            )
             for t, w in raw_task_w.items()
         }
+        for t, b in self.task_type_boosts.items():
+            if t not in new_task_w:
+                new_task_w[t] = min(self.max_weight, max(self.min_weight, b))
 
         raw_bucket_w: dict[str, float] = {}
         for bname, _, _ in COMPLEXITY_BUCKETS:
@@ -804,11 +819,19 @@ def make_veriread_rollout_fn(
                     truncated=truncated,
                     tool_history=executor.history,
                 )
-                reward_scalar = (
-                    shape_training_reward(rb, cfg.reward_scale)
-                    if (cfg.shape_reward and not evaluation)
-                    else float(rb.total)
-                )
+                if not evaluation:
+                    train_r = apply_tight_grounding_training_reward(
+                        rb,
+                        task.task_type,
+                        tight_grounding_weight=cfg.tight_grounding_weight,
+                    )
+                    if cfg.shape_reward:
+                        train_rb = RewardBreakdown(total=train_r, base_total=rb.base_total)
+                        reward_scalar = shape_training_reward(train_rb, cfg.reward_scale)
+                    else:
+                        reward_scalar = float(train_r)
+                else:
+                    reward_scalar = float(rb.total)
 
             if evaluation and cfg.eval_transcript_log_path:
                 _write_transcript(
@@ -830,23 +853,28 @@ def make_veriread_rollout_fn(
                 )
                 for seg in segments
             ]
+            run_meta: dict[str, Any] = {
+                "task_type": task.task_type,
+                "output_format": task.output_format,
+                "code": task.code,
+                "raw_total": float(rb.total),
+                "base_total": float(rb.base_total),
+                "format_reward": float(rb.format_reward),
+                "text_reward": float(rb.text_reward),
+                "geometry_reward": float(rb.geometry_reward),
+                "vqa_reward": float(rb.vqa_reward),
+                "tool_bonus": float(rb.tool_bonus),
+                "tool_calls_used": int(tool_calls_used),
+                "num_turns": len(segments),
+                "truncated": bool(truncated),
+            }
+            if "tight_poly_iou" in rb.details:
+                run_meta["tight_poly_iou"] = float(rb.details["tight_poly_iou"])
+                run_meta["iou50_rate"] = float(rb.details.get("iou50_rate", 0.0))
+                run_meta["iou75_rate"] = float(rb.details.get("iou75_rate", 0.0))
             return RolloutRun(
                 segments=rollout_samples,
-                metadata={
-                    "task_type": task.task_type,
-                    "output_format": task.output_format,
-                    "code": task.code,
-                    "raw_total": float(rb.total),
-                    "base_total": float(rb.base_total),
-                    "format_reward": float(rb.format_reward),
-                    "text_reward": float(rb.text_reward),
-                    "geometry_reward": float(rb.geometry_reward),
-                    "vqa_reward": float(rb.vqa_reward),
-                    "tool_bonus": float(rb.tool_bonus),
-                    "tool_calls_used": int(tool_calls_used),
-                    "num_turns": len(segments),
-                    "truncated": bool(truncated),
-                },
+                metadata=run_meta,
             )
         finally:
             executor = None  # release PIL buffers promptly
