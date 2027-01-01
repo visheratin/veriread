@@ -11,7 +11,8 @@ from typing import Any
 
 from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
-Image.MAX_IMAGE_PIXELS = None
+# Allow high-resolution 8K+ archival/benchmark scans while keeping a finite ceiling against decompression bombs
+Image.MAX_IMAGE_PIXELS = max(getattr(Image, "MAX_IMAGE_PIXELS", 0) or 0, 200_000_000)
 
 from .transforms import ImageTransform, transform_image
 
@@ -292,6 +293,75 @@ def encode_pil_data_url(im: Image.Image, max_side: int = 1600, fmt: str = "PNG")
     return f"data:{mime};base64,{base64.b64encode(buf.getvalue()).decode('ascii')}"
 
 
+def compose_orient_mat(
+    left: tuple[float, float, float, float],
+    right: tuple[float, float, float, float],
+) -> tuple[float, float, float, float]:
+    """Compose 2x2 orthogonal matrices `left @ right` acting on centered [0, 100] image coordinates."""
+    l00, l01, l10, l11 = left
+    r00, r01, r10, r11 = right
+    return (
+        l00 * r00 + l01 * r10,
+        l00 * r01 + l01 * r11,
+        l10 * r00 + l11 * r10,
+        l10 * r01 + l11 * r11,
+    )
+
+
+def rot_orient_mat(angle_deg: float) -> tuple[float, float, float, float]:
+    """2x2 matrix for clockwise rotation by `angle_deg` in y-down image coordinates."""
+    import math
+
+    a = float(angle_deg) % 360.0
+    if abs(a) < 1e-6 or abs(a - 360.0) < 1e-6:
+        return (1.0, 0.0, 0.0, 1.0)
+    if abs(a - 90.0) < 1e-6:
+        return (0.0, -1.0, 1.0, 0.0)
+    if abs(a - 180.0) < 1e-6:
+        return (-1.0, 0.0, 0.0, -1.0)
+    if abs(a - 270.0) < 1e-6:
+        return (0.0, 1.0, -1.0, 0.0)
+    rad = math.radians(a)
+    c, s = math.cos(rad), math.sin(rad)
+    return (c, -s, s, c)
+
+
+def flip_orient_mat(direction: str) -> tuple[float, float, float, float]:
+    """2x2 matrix for horizontal or vertical reflection in y-down image coordinates."""
+    if direction == "vertical":
+        return (1.0, 0.0, 0.0, -1.0)
+    return (-1.0, 0.0, 0.0, 1.0)
+
+
+def _apply_orient_matrix_to_image(
+    orig: Image.Image,
+    mat: tuple[float, float, float, float],
+) -> Image.Image:
+    """Render `orig` under 2x2 orthogonal transform `mat` in a single pass (zero compounding padding or blur)."""
+    import math
+
+    m00, m01, m10, m11 = mat
+    det = m00 * m11 - m01 * m10
+    if det >= 0.0:
+        work = orig
+        deg = math.degrees(math.atan2(m10, m00)) % 360.0
+    else:
+        deg = math.degrees(math.atan2(-m10, -m00)) % 360.0
+        if abs(deg - 180.0) < 1e-4:
+            return ImageOps.flip(orig)
+        work = ImageOps.mirror(orig)
+
+    if deg < 1e-4 or (360.0 - deg) < 1e-4:
+        return work
+    if abs(deg - 90.0) < 1e-4:
+        return work.rotate(-90, expand=True)
+    if abs(deg - 180.0) < 1e-4:
+        return work.rotate(180, expand=True)
+    if abs(deg - 270.0) < 1e-4:
+        return work.rotate(90, expand=True)
+    return work.rotate(-deg, expand=True, resample=Image.BICUBIC)
+
+
 class VisualToolExecutor:
     """Executes deterministic PIL-based visual inspection and scratchpad tools on an episode's image."""
 
@@ -309,10 +379,9 @@ class VisualToolExecutor:
         self._orig = transform_image(raw, image_transform)
         self._oriented_base = self._orig
         self._current = self._orig
+        self._is_subview: bool = False
         self._canvas: Image.Image | None = None
-        self._rot_deg: float = 0.0
-        self._flip_h: bool = False
-        self._flip_v: bool = False
+        self._orient_mat: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 1.0)
         self._seen_signatures: set[str] = set()
         self.history: list[ToolCallRecord] = []
 
@@ -321,8 +390,9 @@ class VisualToolExecutor:
             self._canvas = self._oriented_base.copy()
         return self._canvas
 
-    def _state_key(self) -> tuple[float, bool, bool]:
-        return (round(self._rot_deg % 360.0, 1), self._flip_h, self._flip_v)
+    def _state_key(self) -> tuple[float, float, float, float]:
+        m00, m01, m10, m11 = self._orient_mat
+        return (round(m00, 3), round(m01, 3), round(m10, 3), round(m11, 3))
 
     @property
     def orig_image(self) -> Image.Image:
@@ -369,7 +439,7 @@ class VisualToolExecutor:
         ok: bool,
         turn: int,
         box_norm100: tuple[float, float, float, float] | None = None,
-        state_before: tuple[float, bool, bool] | None = None,
+        state_before: tuple[float, float, float, float] | None = None,
     ) -> ToolCallRecord:
         st = state_before if state_before is not None else self._state_key()
         sig = json.dumps({"n": name, "a": args, "s": st}, sort_keys=True, default=str)
@@ -409,10 +479,15 @@ class VisualToolExecutor:
                 nh = max(1, int(round(crop.height * eff_scale)))
                 zoomed = crop.resize((nw, nh), Image.LANCZOS)
                 self._current = zoomed
+                self._is_subview = True
+                b1000 = [int(round(v * 10.0)) for v in nbox]
                 rec = self._record(name, args, True, turn, box_norm100=nbox, state_before=state_before)
                 return ToolResult(
                     ok=True,
-                    message=f"Cropped [{px0},{py0},{px1},{py1}] px and zoomed to {nw}x{nh}. Report final coordinates in the ORIGINAL full-image frame.",
+                    message=(
+                        f"Cropped [{b1000[0]},{b1000[1]},{b1000[2]},{b1000[3]}] (0..1000 frame) and zoomed to {nw}x{nh} px. "
+                        "Report final coordinates in the ORIGINAL full-image frame."
+                    ),
                     image_data_url=_enc(zoomed),
                     image_size=(nw, nh),
                     record=rec,
@@ -423,11 +498,14 @@ class VisualToolExecutor:
                 angle = float(args.get("angle_deg", 90.0))
                 if not math.isfinite(angle):
                     raise ValueError(f"Non-finite angle_deg: {angle}")
-                rot = self._current.rotate(-angle, expand=True, resample=Image.BICUBIC)
+                self._orient_mat = compose_orient_mat(rot_orient_mat(angle), self._orient_mat)
+                self._oriented_base = _apply_orient_matrix_to_image(self._orig, self._orient_mat)
+                if self._is_subview:
+                    rot = self._current.rotate(-angle, expand=True, resample=Image.BICUBIC)
+                else:
+                    rot = self._oriented_base
                 self._current = rot
-                self._oriented_base = self._oriented_base.rotate(-angle, expand=True, resample=Image.BICUBIC)
                 self._canvas = None
-                self._rot_deg = (self._rot_deg + angle) % 360.0
                 rec = self._record(name, args, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,
@@ -439,15 +517,14 @@ class VisualToolExecutor:
 
             if name == "flip_view":
                 direction = str(args.get("direction", "horizontal")).strip().lower()
-                if direction == "vertical":
-                    flipped = ImageOps.flip(self._current)
-                    self._oriented_base = ImageOps.flip(self._oriented_base)
-                    self._flip_v = not self._flip_v
-                else:
+                if direction != "vertical":
                     direction = "horizontal"
-                    flipped = ImageOps.mirror(self._current)
-                    self._oriented_base = ImageOps.mirror(self._oriented_base)
-                    self._flip_h = not self._flip_h
+                self._orient_mat = compose_orient_mat(flip_orient_mat(direction), self._orient_mat)
+                self._oriented_base = _apply_orient_matrix_to_image(self._orig, self._orient_mat)
+                if self._is_subview:
+                    flipped = ImageOps.flip(self._current) if direction == "vertical" else ImageOps.mirror(self._current)
+                else:
+                    flipped = self._oriented_base
                 self._current = flipped
                 self._canvas = None
                 rec = self._record(name, {"direction": direction}, True, turn, state_before=state_before)
@@ -466,6 +543,7 @@ class VisualToolExecutor:
                         float(args["x0"]), float(args["y0"]), float(args["x1"]), float(args["y1"]), im=self._oriented_base
                     )
                     im = self._oriented_base.crop((px0, py0, px1, py1))
+                    self._is_subview = True
                 else:
                     im = self._current.copy()
                 contrast = max(0.5, min(3.0, float(args.get("contrast", 1.6))))
@@ -499,6 +577,7 @@ class VisualToolExecutor:
                     dr.text((x + 2, 2), str(g), fill=(255, 255, 0))
                     dr.text((2, y + 2), str(g), fill=(255, 255, 0))
                 self._current = im
+                self._is_subview = False
                 rec = self._record(name, {"step": step}, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,
@@ -523,10 +602,12 @@ class VisualToolExecutor:
                     draw.text((px0 + 3, max(0, py0 - 14)), label, fill=(255, 255, 255, 255))
                 self._canvas = overlay.convert("RGB")
                 self._current = self._canvas
+                self._is_subview = False
+                b1000 = [int(round(v * 10.0)) for v in nbox]
                 rec = self._record(name, args, True, turn, box_norm100=nbox, state_before=state_before)
                 return ToolResult(
                     ok=True,
-                    message=f"Highlighted box [{px0},{py0},{px1},{py1}] px on scratchpad.",
+                    message=f"Highlighted box [{b1000[0]},{b1000[1]},{b1000[2]},{b1000[3]}] (0..1000 frame) on scratchpad.",
                     image_data_url=_enc(self._canvas),
                     image_size=self._canvas.size,
                     record=rec,
@@ -555,6 +636,7 @@ class VisualToolExecutor:
                     dr.text((4, min(H - 16, y + 4)), f"y={int(round(pos))}", fill=rgb)
                 self._canvas = canvas
                 self._current = canvas
+                self._is_subview = False
                 rec = self._record(name, {"orientation": orient, "pos": pos}, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,
@@ -581,10 +663,12 @@ class VisualToolExecutor:
                 canvas.paste(region, (px0, py0))
                 self._canvas = canvas
                 self._current = canvas
+                self._is_subview = False
+                b1000 = [int(round(v * 10.0)) for v in nbox]
                 rec = self._record(name, args, True, turn, box_norm100=nbox, state_before=state_before)
                 return ToolResult(
                     ok=True,
-                    message=f"Masked region [{px0},{py0},{px1},{py1}] px (mode={mode}).",
+                    message=f"Masked region [{b1000[0]},{b1000[1]},{b1000[2]},{b1000[3]}] (0..1000 frame, mode={mode}).",
                     image_data_url=_enc(canvas),
                     image_size=canvas.size,
                     record=rec,
@@ -593,10 +677,9 @@ class VisualToolExecutor:
             if name == "reset_view":
                 self._oriented_base = self._orig
                 self._current = self._orig
+                self._is_subview = False
                 self._canvas = None
-                self._rot_deg = 0.0
-                self._flip_h = False
-                self._flip_v = False
+                self._orient_mat = (1.0, 0.0, 0.0, 1.0)
                 rec = self._record(name, {}, True, turn, state_before=state_before)
                 return ToolResult(
                     ok=True,

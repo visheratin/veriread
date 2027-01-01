@@ -227,6 +227,7 @@ def run_single_episode(
     max_turns: int,
     max_tokens: int,
     enable_tools: bool,
+    max_tool_calls: int = 8,
 ) -> dict[str, Any]:
     url, api_key, wire_model, resolved_provider = _resolve_endpoint(model, provider)
     env = MultiTurnOCREnv(
@@ -234,8 +235,10 @@ def run_single_episode(
         max_turns=max_turns,
         enable_tools=enable_tools,
         max_image_side=1600,
+        max_tool_calls=max_tool_calls if max_tool_calls > 0 else None,
     )
     obs = env.reset(task_spec=spec)
+    cur_obs = obs
 
     prompt_tokens = 0
     completion_tokens = 0
@@ -257,7 +260,7 @@ def run_single_episode(
                 }
             ]
             for turn_idx in range(max_turns):
-                use_tools = TOOL_SCHEMAS if (enable_tools and turn_idx < max_turns - 1) else None
+                use_tools = cur_obs.tools if (enable_tools and turn_idx < max_turns - 1 and cur_obs.tools) else None
                 resp = _call_openai_responses(
                     api_key=api_key,
                     model=wire_model,
@@ -297,13 +300,14 @@ def run_single_episode(
                     break
 
                 next_obs = step_res.observation
+                cur_obs = next_obs
                 next_items: list[dict[str, Any]] = []
                 if tool_calls:
                     fb_by_id = {fb.get("call_id"): fb for fb in next_obs.tool_feedback if fb.get("call_id")}
                     for tc in tool_calls:
                         tc_id = tc["id"]
                         fb = fb_by_id.get(tc_id)
-                        fb_msg = fb["message"] if fb else "Skipped (max 3 tool calls per turn)."
+                        fb_msg = fb["message"] if fb else "Skipped (tool call cap reached)."
                         next_items.append({
                             "type": "function_call_output",
                             "call_id": tc_id,
@@ -338,7 +342,7 @@ def run_single_episode(
                 },
             ]
             for turn_idx in range(max_turns):
-                use_tools = TOOL_SCHEMAS if (enable_tools and turn_idx < max_turns - 1) else None
+                use_tools = cur_obs.tools if (enable_tools and turn_idx < max_turns - 1 and cur_obs.tools) else None
                 resp = _call_chat(
                     url=url,
                     api_key=api_key,
@@ -369,13 +373,14 @@ def run_single_episode(
                     break
 
                 next_obs = step_res.observation
+                cur_obs = next_obs
                 img_parts_chat: list[dict[str, Any]] = []
                 if tool_calls:
                     fb_by_id = {fb.get("call_id"): fb for fb in next_obs.tool_feedback if fb.get("call_id")}
                     for tc in tool_calls:
                         tc_id = tc.get("id") or "call_0"
                         fb = fb_by_id.get(tc_id)
-                        fb_msg = fb["message"] if fb else "Skipped (max 3 tool calls per turn)."
+                        fb_msg = fb["message"] if fb else "Skipped (tool call cap reached)."
                         messages.append({"role": "tool", "tool_call_id": tc_id, "content": fb_msg})
                     for fb in next_obs.tool_feedback:
                         if fb.get("image_data_url"):
@@ -398,6 +403,7 @@ def run_single_episode(
     det = bd.get("details") or {}
     in_rate, out_rate = MODEL_PRICING.get(wire_model, MODEL_PRICING.get(model, (0.0, 0.0)))
     cost_usd = (prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000.0
+    raw_total = float(step_res.reward) if step_res is not None else 0.0
 
     return {
         "task_id": spec.task_id,
@@ -408,7 +414,8 @@ def run_single_episode(
         "provider": resolved_provider,
         "reasoning_effort": reasoning_effort,
         "error": error_str or None,
-        "reward_total": float(step_res.reward) if step_res is not None else 0.0,
+        "reward_total": raw_total,
+        "reward_base_total": float(bd.get("base_total", raw_total)),
         "reward_format": float(bd.get("format_reward", 0.0)),
         "reward_text": float(bd.get("text_reward", 0.0)),
         "reward_geometry": float(bd.get("geometry_reward", 0.0)),
@@ -416,7 +423,7 @@ def run_single_episode(
         "reward_tool_bonus": float(bd.get("tool_bonus", 0.0)),
         "turns_used": int(info.get("turns_used", 0)),
         "tool_calls_used": int(info.get("tool_calls_used", 0)),
-        "grounded_tool_hits": int(det.get("grounded_tool_hits", info.get("grounded_tool_hits", 0))),
+        "grounded_tool_hits": int(det.get("grounded_hits", det.get("grounded_tool_hits", info.get("grounded_tool_hits", 0)))),
         "repetition_loop": bool(det.get("repetition_loop", info.get("repetition_loop", False))),
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -443,6 +450,7 @@ def summarize_results(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "n_ok": len(ok),
         "n_err": n - len(ok),
         "reward_total": avg(ok, "reward_total"),
+        "reward_base_total": avg(ok, "reward_base_total"),
         "reward_format": avg(ok, "reward_format"),
         "reward_text": avg(ok, "reward_text"),
         "reward_geometry": avg(ok, "reward_geometry"),
@@ -1035,6 +1043,7 @@ def _finalize_episode_record(
     det = bd.get("details") or {}
     in_rate, out_rate = MODEL_PRICING.get(wire_model, MODEL_PRICING.get(model, (0.0, 0.0)))
     cost_usd = batch_discount * (prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000.0
+    raw_total = float(step_res.reward) if step_res is not None else 0.0
     return {
         "task_id": spec.task_id,
         "code": spec.code,
@@ -1045,7 +1054,8 @@ def _finalize_episode_record(
         "reasoning_effort": reasoning_effort,
         "batch_mode": batch_discount < 1.0,
         "error": error_str or None,
-        "reward_total": float(step_res.reward) if step_res is not None else 0.0,
+        "reward_total": raw_total,
+        "reward_base_total": float(bd.get("base_total", raw_total)),
         "reward_format": float(bd.get("format_reward", 0.0)),
         "reward_text": float(bd.get("text_reward", 0.0)),
         "reward_geometry": float(bd.get("geometry_reward", 0.0)),
@@ -1053,7 +1063,7 @@ def _finalize_episode_record(
         "reward_tool_bonus": float(bd.get("tool_bonus", 0.0)),
         "turns_used": int(info.get("turns_used", 0)),
         "tool_calls_used": int(info.get("tool_calls_used", 0)),
-        "grounded_tool_hits": int(det.get("grounded_tool_hits", info.get("grounded_tool_hits", 0))),
+        "grounded_tool_hits": int(det.get("grounded_hits", det.get("grounded_tool_hits", info.get("grounded_tool_hits", 0)))),
         "repetition_loop": bool(det.get("repetition_loop", info.get("repetition_loop", False))),
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
@@ -1232,6 +1242,7 @@ def run_batch_episodes(
                 max_turns=max_turns,
                 enable_tools=enable_tools,
                 max_image_side=1600,
+                max_tool_calls=max_tool_calls if max_tool_calls > 0 else None,
             )
             obs = env.reset(task_spec=sp)
             payload_file = state_dir / f"{idx:04d}.json"
@@ -1401,6 +1412,7 @@ def run_batch_episodes(
                         max_turns=max_turns,
                         enable_tools=enable_tools,
                         max_image_side=1600,
+                        max_tool_calls=max_tool_calls if max_tool_calls > 0 else None,
                     )
                     env.reset(task_spec=sp)
                     for prev_act in st["past_actions"]:
@@ -1641,6 +1653,7 @@ def main() -> None:
                                 args.max_turns,
                                 args.max_tokens,
                                 not args.no_tools,
+                                args.max_tool_calls,
                             ): sp
                             for sp in todo
                         }

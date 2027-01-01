@@ -622,7 +622,12 @@ _CONFUSABLES: list[tuple[str, str]] = [
 ]
 
 
-def corrupt_transcript(lines: list[str], rng: random.Random, n_edits: int | None = None) -> tuple[str, list[str]]:
+def corrupt_transcript(
+    lines: list[str],
+    rng: random.Random,
+    n_edits: int | None = None,
+    extra_tokens: list[str] | None = None,
+) -> tuple[str, list[str]]:
     """
     Apply 1..3 realistic OCR corruptions to `lines` and return `(corrupted_text, edit_log)`.
     Guarantees the corrupted text differs from the original if `lines` is non-empty.
@@ -637,7 +642,6 @@ def corrupt_transcript(lines: list[str], rng: random.Random, n_edits: int | None
         ops = ["char_sub", "digit_swap"]
         if len(work) >= 3:
             ops.append("drop_line")
-        if len(work) >= 2:
             ops.append("dup_line")
         ops.append("insert_word")
         op = rng.choice(ops)
@@ -675,21 +679,47 @@ def corrupt_transcript(lines: list[str], rng: random.Random, n_edits: int | None
             edits.append(f"drop_line@L{idx}")
             continue
 
-        if op == "dup_line" and len(work) >= 2:
+        if op == "dup_line" and len(work) >= 3:
             idx = rng.randrange(len(work))
-            work.insert(idx, work[idx])
-            edits.append(f"dup_line@L{idx}")
+            non_adj = [p for p in range(len(work) + 1) if p != idx and p != idx + 1]
+            ins_pos = rng.choice(non_adj)
+            work.insert(ins_pos, work[idx])
+            edits.append(f"dup_line@L{idx}->L{ins_pos}")
             continue
 
-        # Fallback: insert a plausible extra word on a random line
+        # Fallback: insert a realistic contextual token at a random word boundary inside a line
         idx = rng.randrange(len(work))
-        extra = rng.choice(["Inc.", "2024", "REF", "TOTAL", "PAGE"])
-        work[idx] = f"{work[idx]} {extra}"
+        words = work[idx].split(" ")
+        ref_word = rng.choice([w for w in words if w.isalpha()] or words)
+        if extra_tokens:
+            raw_tok = rng.choice(extra_tokens)
+            extra = _match_word_case(raw_tok, ref_word) if raw_tok.isalpha() and ref_word.isalpha() else raw_tok
+        else:
+            full_low = "\n".join(work).lower()
+            extra = _clean_fallback_token(ref_word, full_low, rng) or _match_word_case(
+                rng.choice(_CLEAN_FALLBACK_TOKENS), ref_word
+            )
+        ins_w = rng.randint(0, len(words))
+        words.insert(ins_w, extra)
+        work[idx] = " ".join(words)
         edits.append(f"insert_word:{extra}@L{idx}")
 
     corrupted = "\n".join(work)
     if corrupted == "\n".join(lines):
-        work[0] = work[0] + " X"
-        edits.append("fallback_append@L0")
+        chars = list(work[0])
+        alnum_idxs = [i for i, ch in enumerate(chars) if ch.isalnum()]
+        if alnum_idxs:
+            ci = rng.choice(alnum_idxs)
+            ch = chars[ci]
+            if ch.isdigit():
+                chars[ci] = str((int(ch) + 1) % 10)
+            elif ch.isupper():
+                chars[ci] = "E" if ch != "E" else "A"
+            else:
+                chars[ci] = "e" if ch != "e" else "a"
+            work[0] = "".join(chars)
+        else:
+            work[0] = f"{work[0]} {rng.choice(_CLEAN_FALLBACK_TOKENS).lower()}".strip()
+        edits.append("fallback_perturb@L0")
         corrupted = "\n".join(work)
     return corrupted, edits

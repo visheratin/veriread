@@ -88,18 +88,31 @@ def run_episode_openrouter(
             break
 
         obs = res.observation
-        # Append tool feedback messages + returned cropped/rotated/enhanced images
-        for fb in obs.tool_feedback:
-            if fb.get("call_id"):
+        raw_tcs = msg.get("tool_calls") if isinstance(msg, dict) else None
+        if isinstance(raw_tcs, list) and raw_tcs:
+            fb_by_id = {str(fb["call_id"]): fb for fb in obs.tool_feedback if fb.get("call_id")}
+            unmatched_fbs = [fb for fb in obs.tool_feedback if not fb.get("call_id")]
+            for tc in raw_tcs:
+                tc_id = str((tc or {}).get("id") or "")
+                if tc_id and tc_id in fb_by_id:
+                    fb_msg = fb_by_id[tc_id]["message"]
+                elif not tc_id and unmatched_fbs:
+                    fb_msg = unmatched_fbs.pop(0)["message"]
+                else:
+                    fb_msg = "Skipped (tool call cap reached)."
                 messages.append({
                     "role": "tool",
-                    "tool_call_id": fb["call_id"],
-                    "content": fb["message"],
+                    "tool_call_id": tc_id,
+                    "content": fb_msg,
                 })
-            user_parts: list[dict[str, Any]] = [{"type": "text", "text": f"{fb['message']}\n{obs.user_prompt}"}]
+
+        summary_msgs = [fb["message"] for fb in obs.tool_feedback if fb.get("message")]
+        combined_text = "\n".join([*summary_msgs, obs.user_prompt]).strip()
+        user_parts: list[dict[str, Any]] = [{"type": "text", "text": combined_text}]
+        for fb in obs.tool_feedback:
             if fb.get("image_data_url"):
                 user_parts.append({"type": "image_url", "image_url": {"url": fb["image_data_url"]}})
-            messages.append({"role": "user", "content": user_parts})
+        messages.append({"role": "user", "content": user_parts})
 
     from ..rl_hygiene import build_turn_loss_masks, compute_trajectory_hygiene
 

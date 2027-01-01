@@ -1,16 +1,16 @@
 """
-Example launch script to train a VLM (Inkling-2-Mini or Qwen3.6-VL) on `ocr_rl_env`
+Example launch script to train a VLM (Inkling-2-Mini or Qwen3.6-VL) on `veriread`
 using Thinking Machines Lab's Tinker platform (`tinker-cookbook`).
 
 Prerequisites:
-    pip install -e ./ocr_rl_env[tinker]
+    pip install -e ".[tinker]"
     export TINKER_API_KEY=...
 
 Example:
-    python ocr_rl_env/examples/train_tinker_rl.py \
-        dataset_root=/path/to/local/ocr-rl-data \
-        model_name=thinkingmachines/Inkling-2-Mini \
-        log_path=~/tinker-runs/ocr-rl-inkling2
+    python examples/train_tinker_rl.py \
+        dataset_root=visheratin/veriread \
+        model_name=thinkingmachines/Inkling-2-Mini:peft:65536:free \
+        log_path=~/tinker-runs/veriread-inkling2
 """
 from __future__ import annotations
 

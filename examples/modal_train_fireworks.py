@@ -12,10 +12,10 @@ Setup:
 
 Usage:
     # 1. Quick 1-step end-to-end multimodal RL smoke test on Inkling 2 Small (free tier)
-    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run veriread/examples/modal_train_fireworks.py --mode smoke
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_train_fireworks.py --mode smoke
 
     # 2. Full detached RL training run (up to 24h per job)
-    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run --detach veriread/examples/modal_train_fireworks.py \
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run --detach examples/modal_train_fireworks.py \
         --mode train --run-name veriread-inkling2-small-fw-free
 """
 from __future__ import annotations
@@ -54,6 +54,8 @@ image = (
     .pip_install(
         "fireworks-ai[training]>=1.2.43",
         "transformers>=4.45.0",
+        "datasets>=2.20.0",
+        "pyarrow>=16.0.0",
         "huggingface_hub>=0.24.0",
         "hf_transfer>=0.1.8",
         "pydantic>=2.6.0",
@@ -107,6 +109,7 @@ def _delete_fw_session(api_key: str, session_name: str | None) -> None:
 def train_fireworks_rl(
     run_name: str = "veriread-inkling2-small-fw-free",
     base_model: str = "accounts/fireworks/models/inkling-2-small",
+    dataset_root: str = "/data/ocr-rl-data",
     tokenizer_model: str = "thinkingmachines/Inkling-2-Small",
     renderer_name: str = "inkling2",
     training_tier: str = "free",
@@ -162,9 +165,24 @@ def train_fireworks_rl(
     log_dir = Path(f"/runs/{run_name}")
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    data_root = Path("/data/ocr-rl-data")
+    root_str = dataset_root or "/data/ocr-rl-data"
+    data_root = Path(root_str)
+    is_local_mirror = (data_root / "data").is_dir()
+    is_manifest_file = root_str.endswith(".jsonl") and data_root.is_file()
     qf = quality_flags if quality_flags and Path(quality_flags).exists() else None
-    em = eval_manifest if eval_manifest and Path(eval_manifest).exists() else None
+    em: str | None = eval_manifest if eval_manifest and Path(eval_manifest).exists() else None
+    if em is None and not is_local_mirror and not is_manifest_file and "/" in root_str:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            em = hf_hub_download(
+                repo_id=root_str,
+                repo_type="dataset",
+                filename="eval_manifest_305.jsonl",
+                token=os.environ.get("HF_TOKEN"),
+            )
+        except Exception:
+            em = None
 
     t0 = time.time()
     all_eval_rows = build_veriread_eval_rows(em) if em else []
@@ -172,17 +190,37 @@ def train_fireworks_rl(
     eval_rows = all_eval_rows[:eval_max_rows] if (eval_max_rows and eval_max_rows > 0) else all_eval_rows
 
     print(
-        f"[fw-rl] Loading dataset from {data_root} "
+        f"[fw-rl] Loading dataset from {root_str} "
         f"(quality_flags={qf}, exclude={len(exclude_ids or ())} test IDs)...",
         flush=True,
     )
-    ds = OCRDataset.from_hf_local_mirror(
-        data_root,
-        quality_flags_path=qf,
-        gold_only=bool(qf),
-        exclude_sample_ids=exclude_ids,
-    )
+    if is_manifest_file:
+        ds = OCRDataset.from_manifest_jsonl(data_root, split="train")
+        if len(ds) == 0:
+            ds = OCRDataset.from_manifest_jsonl(data_root)
+    elif is_local_mirror:
+        ds = OCRDataset.from_hf_local_mirror(
+            data_root,
+            quality_flags_path=qf,
+            gold_only=bool(qf),
+            exclude_sample_ids=exclude_ids,
+        )
+    else:
+        ds = OCRDataset.from_hf_dataset(root_str, split="train")
     print(f"[fw-rl] Loaded {len(ds)} train samples in {time.time() - t0:.1f}s", flush=True)
+
+    if eval_rows and any(not Path(r["task"].image_path).exists() for r in eval_rows):
+        test_lookup = {s.sample_id: str(s.image_path) for s in ds.samples}
+        if not is_local_mirror and not is_manifest_file:
+            try:
+                hf_test = OCRDataset.from_hf_dataset(root_str, split="test")
+                test_lookup.update({s.sample_id: str(s.image_path) for s in hf_test.samples})
+            except Exception:
+                pass
+        for r in eval_rows:
+            sp = r["task"]
+            if not Path(sp.image_path).exists() and sp.sample_id in test_lookup:
+                sp.image_path = test_lookup[sp.sample_id]
 
     adaptive_sampler = AdaptiveTaskSampler(
         ds,
@@ -303,6 +341,7 @@ def train_fireworks_rl(
 def eval_base_fireworks(
     run_name: str = "veriread-inkling2-small-fw-base-eval",
     base_model: str = "accounts/fireworks/models/inkling-2-small",
+    dataset_root: str = "/data/ocr-rl-data",
     tokenizer_model: str = "thinkingmachines/Inkling-2-Small",
     renderer_name: str = "inkling2",
     training_tier: str = "free",
@@ -326,6 +365,7 @@ def eval_base_fireworks(
     from fireworks.training.sdk import FiretitanServiceClient
     from training.utils.supervised import load_tokenizer
 
+    from veriread import OCRDataset
     from veriread.adapters.fireworks_adapter import (
         FireworksVeriReadConfig,
         build_veriread_eval_rows,
@@ -336,9 +376,27 @@ def eval_base_fireworks(
     api_key = os.environ["FIREWORKS_API_KEY"]
     log_dir = Path(f"/runs/{run_name}")
     log_dir.mkdir(parents=True, exist_ok=True)
+    em_path: str = eval_manifest
+    if not Path(em_path).exists() and dataset_root and "/" in dataset_root and not Path(dataset_root).exists():
+        from huggingface_hub import hf_hub_download
+
+        em_path = hf_hub_download(
+            repo_id=dataset_root,
+            repo_type="dataset",
+            filename="eval_manifest_305.jsonl",
+            token=os.environ.get("HF_TOKEN"),
+        )
     eval_rows = build_veriread_eval_rows(
-        eval_manifest, max_rows=eval_max_rows if eval_max_rows > 0 else None
+        em_path, max_rows=eval_max_rows if eval_max_rows > 0 else None
     )
+    if eval_rows and any(not Path(r["task"].image_path).exists() for r in eval_rows):
+        if dataset_root and not (Path(dataset_root) / "data").is_dir():
+            hf_test = OCRDataset.from_hf_dataset(dataset_root, split="test")
+            test_lookup = {s.sample_id: str(s.image_path) for s in hf_test.samples}
+            for r in eval_rows:
+                sp = r["task"]
+                if not Path(sp.image_path).exists() and sp.sample_id in test_lookup:
+                    sp.image_path = test_lookup[sp.sample_id]
 
     tokenizer = load_tokenizer(tokenizer_model, None, base_model=base_model)
     service = FiretitanServiceClient(
@@ -432,6 +490,7 @@ def main(
     mode: str = "smoke",
     run_name: str = "",
     base_model: str = "accounts/fireworks/models/inkling-2-small",
+    dataset_root: str = "/data/ocr-rl-data",
     tokenizer_model: str = "thinkingmachines/Inkling-2-Small",
     renderer_name: str = "inkling2",
     training_tier: str = "free",
@@ -443,6 +502,7 @@ def main(
     eval_max_completion_tokens: int = 16384,
     max_turns: int = 9,
     max_tool_calls: int = 8,
+    single_turn_prob: float = 0.30,
     lora_rank: int = 32,
     learning_rate: float = 5e-5,
     dcp_save_interval: int = 10,
@@ -460,6 +520,7 @@ def main(
         res = train_fireworks_rl.remote(
             run_name=rname,
             base_model=base_model,
+            dataset_root=dataset_root,
             tokenizer_model=tokenizer_model,
             renderer_name="inkling2_disable_thinking",
             training_tier=training_tier,
@@ -488,6 +549,7 @@ def main(
         call = eval_base_fireworks.spawn(
             run_name=rname,
             base_model=base_model,
+            dataset_root=dataset_root,
             tokenizer_model=tokenizer_model,
             renderer_name=renderer_name,
             training_tier=training_tier,
@@ -503,6 +565,7 @@ def main(
         call = train_fireworks_rl.spawn(
             run_name=rname,
             base_model=base_model,
+            dataset_root=dataset_root,
             tokenizer_model=tokenizer_model,
             renderer_name=renderer_name,
             training_tier=training_tier,
@@ -515,6 +578,7 @@ def main(
             eval_max_completion_tokens=eval_max_completion_tokens,
             max_turns=max_turns,
             max_tool_calls=max_tool_calls,
+            single_turn_prob=single_turn_prob,
             lora_rank=lora_rank,
             lora_alpha=lora_rank,
             learning_rate=learning_rate,

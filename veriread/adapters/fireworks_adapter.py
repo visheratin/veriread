@@ -24,6 +24,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from PIL import Image
 
+from veriread.curriculum import CurriculumScheduler
 from veriread.dataset import OCRDataset
 from veriread.env import load_eval_manifest
 from veriread.rewards import RewardBreakdown, RewardEngine
@@ -198,7 +199,9 @@ class AdaptiveTaskSampler:
         samples = list(dataset.samples)
         if not samples:
             raise ValueError("Training dataset is empty")
+        self._dataset = dataset
         self._by_img_c = sorted(samples, key=lambda s: float(s.complexity.score))
+        self._curriculum = CurriculumScheduler(window=0.25)
         self._num_rows = max(1, int(num_rows))
         self.single_turn_prob = float(single_turn_prob)
         self.image_complexity_start = float(image_complexity_start)
@@ -208,8 +211,7 @@ class AdaptiveTaskSampler:
         self.prior_n = float(prior_n)
         self.min_weight = float(min_weight)
         self.max_weight = float(max_weight)
-        pool = negative_pool or NegativeLinePool(dataset)
-        self.gen = TaskGenerator(dataset=dataset, negative_pool=pool, prompt_split="train")
+        self.gen = TaskGenerator(dataset=dataset, negative_pool=negative_pool, prompt_split="train")
 
         self._lock = threading.Lock()
         self.task_type_weights: dict[str, float] = {}
@@ -290,8 +292,9 @@ class AdaptiveTaskSampler:
         ic_cap = self.image_complexity_start + prog * (
             self.image_complexity_end - self.image_complexity_start
         )
-        hi_idx = max(1, int(round(len(self._by_img_c) * min(1.0, max(0.15, ic_cap)))))
-        sample = self._by_img_c[rng.randrange(hi_idx)]
+        sample = self._curriculum.sample_image(
+            self._dataset, rng, image_complexity=ic_cap, stratified_by_code=True
+        )
 
         bucket_names = [b[0] for b in COMPLEXITY_BUCKETS]
         bucket_weights = [cprobs.get(b, 0.25) for b in bucket_names]
@@ -352,22 +355,16 @@ def build_veriread_train_rows(
 ) -> list[dict[str, Any]]:
     """Pre-generate a curriculum-ordered list of VeriRead `TaskSpec` row dicts for Fireworks RL."""
     rng = random.Random(seed)
-    pool = negative_pool or NegativeLinePool(dataset)
-    gen = TaskGenerator(dataset=dataset, negative_pool=pool, prompt_split="train")
-    samples = list(dataset.samples)
-    if not samples:
+    if not dataset.samples:
         raise ValueError("Training dataset is empty")
-
-    # Sort by image complexity for smooth curriculum sampling
-    by_img_c = sorted(samples, key=lambda s: float(getattr(s, "image_complexity", 0.5)))
-    n_samples = len(by_img_c)
+    gen = TaskGenerator(dataset=dataset, negative_pool=negative_pool, prompt_split="train")
+    sched = CurriculumScheduler(window=0.25)
 
     rows: list[dict[str, Any]] = []
     for idx in range(num_rows):
         prog = idx / max(1, num_rows - 1)
         ic_cap = image_complexity_start + prog * (image_complexity_end - image_complexity_start)
-        hi = max(1, int(round(n_samples * min(1.0, max(0.15, ic_cap)))))
-        sample = by_img_c[rng.randrange(hi)]
+        sample = sched.sample_image(dataset, rng, image_complexity=ic_cap, stratified_by_code=True)
 
         if rng.random() < hard_task_prob:
             tc = rng.uniform(0.75, 1.0)
@@ -375,8 +372,14 @@ def build_veriread_train_rows(
             tc_mean = task_complexity_start + prog * (task_complexity_end - task_complexity_start)
             tc = min(1.0, max(0.0, rng.gauss(tc_mean, task_complexity_std)))
 
-        task = gen.generate(sample, task_complexity=tc, rng=rng, prompt_split="train")
         single_turn = rng.random() < single_turn_prob
+        task = gen.generate(
+            sample,
+            task_complexity=tc,
+            rng=rng,
+            single_turn=single_turn,
+            prompt_split="train",
+        )
         rows.append(
             {
                 "id": f"train-{idx:06d}-{task.task_id}",
@@ -510,7 +513,12 @@ def make_veriread_rollout_fn(
         else:
             task = row["task"]
             row_enable_tools = bool(row.get("enable_tools", True))
-        use_tools = bool(cfg.enable_tools and row_enable_tools)
+        use_tools = bool(
+            cfg.enable_tools
+            and row_enable_tools
+            and int(cfg.max_turns) > 1
+            and int(cfg.max_tool_calls) > 0
+        )
         max_turns = max(1, int(cfg.max_turns)) if use_tools else 1
         sample_kwargs = eval_sample_kwargs if evaluation else train_sample_kwargs
         router_replay_requested = bool(sample_kwargs.get("include_routing_matrix"))
@@ -672,7 +680,9 @@ def make_veriread_rollout_fn(
                 budget_remaining = max(0, cfg.max_tool_calls - tool_calls_used)
                 if tool_calls and turn_idx < max_turns and budget_remaining > 0:
                     allowed = tool_calls[: min(3, budget_remaining)]
+                    skipped = tool_calls[len(allowed) :]
                     turn_calls_log: list[dict[str, Any]] = []
+                    pending_user_images: list[str] = []
                     for tc in allowed:
                         res = await asyncio.to_thread(executor.execute, tc, turn_idx, False)
                         tool_calls_used += 1
@@ -698,15 +708,7 @@ def make_veriread_rollout_fn(
                                 if tc.call_id:
                                     tool_msg["tool_call_id"] = tc.call_id
                                 messages.append(tool_msg)
-                                messages.append(
-                                    {
-                                        "role": "user",
-                                        "content": [
-                                            {"type": "image", "image": tool_img_url},
-                                            {"type": "text", "text": "(tool output image above)"},
-                                        ],
-                                    }
-                                )
+                                pending_user_images.append(tool_img_url)
                             else:
                                 tool_msg = {
                                     "role": "tool",
@@ -729,6 +731,18 @@ def make_veriread_rollout_fn(
                                 tool_msg["tool_call_id"] = tc.call_id
                             messages.append(tool_msg)
 
+                    has_native_tcs = bool(parsed_msg.get("tool_calls"))
+                    for tc in skipped:
+                        if tc.call_id or has_native_tcs:
+                            skip_msg: dict[str, Any] = {
+                                "role": "tool",
+                                "name": tc.name,
+                                "content": [{"type": "text", "text": "Skipped (tool call cap reached)."}],
+                            }
+                            if tc.call_id:
+                                skip_msg["tool_call_id"] = tc.call_id
+                            messages.append(skip_msg)
+
                     if evaluation and cfg.eval_transcript_log_path:
                         turn_trace.append(
                             {
@@ -739,7 +753,17 @@ def make_veriread_rollout_fn(
                             }
                         )
 
-                    if turn_idx >= max_turns - 1 or tool_calls_used >= cfg.max_tool_calls:
+                    is_final_turn = turn_idx >= max_turns - 1 or tool_calls_used >= cfg.max_tool_calls
+                    if pending_user_images:
+                        user_content: list[dict[str, Any]] = [
+                            {"type": "image", "image": img_url} for img_url in pending_user_images
+                        ]
+                        note = "(tool output image above)" if len(pending_user_images) == 1 else "(tool output images above)"
+                        if is_final_turn:
+                            note += "\nFINAL TURN: Tool calls are now disabled. Return ONLY your final answer in the exact requested format."
+                        user_content.append({"type": "text", "text": note})
+                        messages.append({"role": "user", "content": user_content})
+                    elif is_final_turn:
                         messages.append(
                             {
                                 "role": "user",
@@ -865,6 +889,7 @@ def make_veriread_evaluation_fn(
         results = await asyncio.gather(*(_one(r) for r in eval_rows))
 
         totals: list[float] = []
+        base_totals: list[float] = []
         by_task: dict[str, list[float]] = defaultdict(list)
         by_fmt: dict[str, list[float]] = defaultdict(list)
         by_complexity: dict[str, list[float]] = defaultdict(list)
@@ -876,17 +901,21 @@ def make_veriread_evaluation_fn(
             if run is None:
                 dropped += 1
                 score = 0.0
+                base_score = 0.0
             else:
                 meta = getattr(run, "metadata", {}) or {}
                 score = float(meta.get("raw_total", 0.0))
+                base_score = float(meta.get("base_total", score))
                 tool_calls_list.append(float(meta.get("tool_calls_used", 0)))
             totals.append(score)
+            base_totals.append(base_score)
             by_task[task.task_type].append(score)
             by_fmt[task.output_format].append(score)
             by_complexity[complexity_bucket(task.task_complexity)].append(score)
 
         metrics: dict[str, float] = {
             "eval/total": sum(totals) / max(1, len(totals)),
+            "eval/base_total": sum(base_totals) / max(1, len(base_totals)),
             "eval/n_tasks": float(len(totals)),
             "eval/dropped": float(dropped),
             "eval/tool_calls_mean": (
@@ -918,6 +947,7 @@ def make_veriread_evaluation_fn(
 
         print(
             f"[eval step={step}] total={metrics['eval/total']:.4f} "
+            f"base_total={metrics['eval/base_total']:.4f} "
             f"(n={len(totals)}, dropped={dropped}, tools={metrics['eval/tool_calls_mean']:.2f})",
             flush=True,
         )

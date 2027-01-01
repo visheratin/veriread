@@ -67,6 +67,7 @@ class MultiTurnOCREnv:
         auto_curriculum: bool = False,
         max_image_side: int = 1600,
         prompt_split: Literal["train", "eval", "all"] = "train",
+        max_tool_calls: int | None = None,
     ):
         self.dataset = dataset
         self.scheduler = scheduler or CurriculumScheduler()
@@ -76,6 +77,7 @@ class MultiTurnOCREnv:
         self.enable_tools = enable_tools
         self.auto_curriculum = auto_curriculum
         self.max_image_side = max_image_side
+        self.max_tool_calls = int(max_tool_calls) if max_tool_calls is not None else None
 
         self._task: TaskSpec | None = None
         self._executor: VisualToolExecutor | None = None
@@ -128,7 +130,12 @@ class MultiTurnOCREnv:
 
         init_url = encode_pil_data_url(self._executor.orig_image, max_side=self.max_image_side)
 
-        sys_prompt = TOOL_SYSTEM_PROMPT if self.enable_tools else "You are a precise OCR and visual document analysis engine. Follow the output format strictly."
+        tools_enabled = (
+            self.enable_tools
+            and self.max_turns > 1
+            and (self.max_tool_calls is None or self.max_tool_calls > 0)
+        )
+        sys_prompt = TOOL_SYSTEM_PROMPT if tools_enabled else "You are a precise OCR and visual document analysis engine. Follow the output format strictly."
         return Observation(
             task_id=self._task.task_id,
             turn=0,
@@ -137,7 +144,7 @@ class MultiTurnOCREnv:
             user_prompt=self._task.prompt,
             image_data_url=init_url,
             image_path=self._task.image_path,
-            tools=TOOL_SCHEMAS if self.enable_tools else [],
+            tools=TOOL_SCHEMAS if tools_enabled else [],
             metadata={
                 "code": self._task.code,
                 "sample_id": self._task.sample_id,
@@ -154,13 +161,23 @@ class MultiTurnOCREnv:
             raise RuntimeError("Episode is finished; call reset() first.")
 
         self._turn += 1
-        tool_calls = parse_tool_calls(action) if self.enable_tools else []
+        tools_enabled = (
+            self.enable_tools
+            and self.max_turns > 1
+            and (self.max_tool_calls is None or self.max_tool_calls > 0)
+        )
+        tool_calls = parse_tool_calls(action) if tools_enabled else []
+        budget_remaining = (
+            max(0, self.max_tool_calls - self._tool_calls_used)
+            if self.max_tool_calls is not None
+            else 3
+        )
 
         # Multi-turn visual tool execution
-        if tool_calls and self._turn < self.max_turns:
+        if tool_calls and self._turn < self.max_turns and budget_remaining > 0:
             feedback: list[dict[str, Any]] = []
             last_img_url: str | None = None
-            for tc in tool_calls[:3]:  # cap parallel calls per turn at 3
+            for tc in tool_calls[: min(3, budget_remaining)]:  # cap parallel calls per turn at 3 and remaining budget
                 res = self._executor.execute(tc, turn=self._turn)
                 self._tool_calls_used += 1
                 if res.image_data_url:
@@ -172,7 +189,9 @@ class MultiTurnOCREnv:
                     "message": res.message,
                     "image_data_url": res.image_data_url,
                 })
-            is_final_turn = self._turn >= self.max_turns - 1
+            is_final_turn = (self._turn >= self.max_turns - 1) or (
+                self.max_tool_calls is not None and self._tool_calls_used >= self.max_tool_calls
+            )
             next_prompt = (
                 "FINAL TURN: Tool calls are now disabled. Return ONLY your final answer in the exact requested format."
                 if is_final_turn
@@ -198,9 +217,9 @@ class MultiTurnOCREnv:
                 info={"tool_calls_executed": len(feedback), "tool_calls_used": self._tool_calls_used},
             )
 
-        # Final answer evaluation (or truncated because model kept calling tools on last turn)
+        # Final answer evaluation (or truncated because model kept calling tools on last turn / past budget)
         self._done = True
-        truncated = bool(tool_calls) and self._turn >= self.max_turns
+        truncated = bool(tool_calls) and (self._turn >= self.max_turns or budget_remaining <= 0)
         raw_answer = "" if truncated else (str(action.get("content") or "") if isinstance(action, dict) else str(action or ""))
 
         rb: RewardBreakdown = self.reward_engine.score(

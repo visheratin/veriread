@@ -14,15 +14,15 @@ Supports:
 
 Usage:
     # Quick stratified OCRBench v2 (EN, 240 tasks) + HR-Bench OCR (4K) on Tinker Mini Base vs RL:
-    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run veriread/examples/modal_eval_external.py \
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_eval_external.py \
         --benchmark both --backend tinker --eval-name mini-base-tools --ocrbench-max-samples 240
 
-    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run veriread/examples/modal_eval_external.py \
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_eval_external.py \
         --benchmark both --backend tinker --eval-name mini-rl-tools \
         --checkpoint "tinker://.../sampler_weights/000050" --ocrbench-max-samples 240
 
     # Fireworks Inkling-2-Small checkpoint:
-    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run veriread/examples/modal_eval_external.py \
+    MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_eval_external.py \
         --benchmark both --backend fireworks --eval-name small-s75-tools \
         --checkpoint "visheratin/run-.../vr-fw-state-step-75" --ocrbench-max-samples 240
 """
@@ -365,7 +365,9 @@ async def _run_single_item_tinker(
             tcs = _extract_tinker_tool_calls(parsed_msg) if enable_tools else []
             budget_rem = max(0, max_tool_calls - tool_calls_used)
             if tcs and ex is not None and turn < max_turns and budget_rem > 0:
-                for tc in tcs[: min(3, budget_rem)]:
+                allowed = tcs[: min(3, budget_rem)]
+                skipped = tcs[len(allowed) :]
+                for tc in allowed:
                     res = await asyncio.to_thread(ex.execute, tc, turn, False)
                     tool_calls_used += 1
                     parts: list[dict[str, Any]] = [{"type": "text", "text": res.message}]
@@ -375,6 +377,17 @@ async def _run_single_item_tinker(
                     if tc.call_id:
                         tmsg["tool_call_id"] = tc.call_id
                     messages.append(tmsg)
+                has_native_tcs = bool(parsed_msg.get("tool_calls"))
+                for tc in skipped:
+                    if tc.call_id or has_native_tcs:
+                        smsg: dict[str, Any] = {
+                            "role": "tool",
+                            "name": tc.name,
+                            "content": [{"type": "text", "text": "Skipped (tool call cap reached)."}],
+                        }
+                        if tc.call_id:
+                            smsg["tool_call_id"] = tc.call_id
+                        messages.append(smsg)
                 if turn >= max_turns - 1 or tool_calls_used >= max_tool_calls:
                     messages.append({
                         "role": "user",
@@ -482,7 +495,9 @@ async def _run_single_item_fireworks(
             tcs = _extract_tool_calls(parsed_msg) if enable_tools else []
             budget_rem = max(0, max_tool_calls - tool_calls_used)
             if tcs and ex is not None and turn < max_turns and budget_rem > 0:
-                for tc in tcs[: min(3, budget_rem)]:
+                allowed = tcs[: min(3, budget_rem)]
+                skipped = tcs[len(allowed) :]
+                for tc in allowed:
                     res = await asyncio.to_thread(ex.execute, tc, turn, False)
                     tool_calls_used += 1
                     parts: list[dict[str, Any]] = [{"type": "text", "text": res.message}]
@@ -492,6 +507,17 @@ async def _run_single_item_fireworks(
                     if tc.call_id:
                         tmsg["tool_call_id"] = tc.call_id
                     messages.append(tmsg)
+                has_native_tcs = bool(parsed_msg.get("tool_calls"))
+                for tc in skipped:
+                    if tc.call_id or has_native_tcs:
+                        smsg: dict[str, Any] = {
+                            "role": "tool",
+                            "name": tc.name,
+                            "content": [{"type": "text", "text": "Skipped (tool call cap reached)."}],
+                        }
+                        if tc.call_id:
+                            smsg["tool_call_id"] = tc.call_id
+                        messages.append(smsg)
                 if turn >= max_turns - 1 or tool_calls_used >= max_tool_calls:
                     messages.append({
                         "role": "user",
@@ -500,6 +526,140 @@ async def _run_single_item_fireworks(
                 continue
 
             final_answer = _extract_text(parsed_msg)
+            break
+
+        return {
+            "answer": final_answer,
+            "tool_calls_used": tool_calls_used,
+            "turns_used": turns_used,
+        }
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except Exception:
+            pass
+
+
+async def _run_single_item_openai(
+    image_pil: Any,
+    prompt_text: str,
+    *,
+    api_url: str,
+    api_key: str,
+    model_name: str,
+    enable_tools: bool,
+    max_turns: int,
+    max_tool_calls: int,
+    max_tokens: int,
+    max_image_side: int,
+    temperature: float,
+) -> dict[str, Any]:
+    from veriread.tools import TOOL_SCHEMAS, TOOL_SYSTEM_PROMPT, VisualToolExecutor, parse_tool_calls
+
+    sys_prompt = (
+        TOOL_SYSTEM_PROMPT
+        if enable_tools
+        else "You are a precise OCR and visual document analysis engine. Follow the user's instructions and output format strictly."
+    )
+
+    def _post_chat(payload: dict[str, Any]) -> dict[str, Any]:
+        req = urllib.request.Request(
+            api_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            return json.loads(resp.read())
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tmp_path = tf.name
+        image_pil.convert("RGB").save(tmp_path, format="PNG")
+
+    try:
+        ex = VisualToolExecutor(tmp_path) if enable_tools else None
+        init_url = _pil_to_data_url(image_pil, max_image_side)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": sys_prompt},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt_text},
+                    {"type": "image_url", "image_url": {"url": init_url}},
+                ],
+            },
+        ]
+        tool_calls_used = 0
+        turns_used = 0
+        final_answer = ""
+
+        for turn in range(1, (max_turns if enable_tools else 1) + 1):
+            turns_used = turn
+            budget_rem = max(0, max_tool_calls - tool_calls_used)
+            payload: dict[str, Any] = {
+                "model": model_name,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
+            }
+            if enable_tools and turn < max_turns and budget_rem > 0:
+                payload["tools"] = TOOL_SCHEMAS
+                payload["tool_choice"] = "auto"
+
+            resp = await asyncio.to_thread(_post_chat, payload)
+            msg = (resp.get("choices") or [{}])[0].get("message") or {}
+            messages.append(msg)
+
+            tcs = parse_tool_calls(msg) if enable_tools else []
+            if tcs and ex is not None and turn < max_turns and budget_rem > 0:
+                allowed = tcs[: min(3, budget_rem)]
+                skipped = tcs[len(allowed) :]
+                has_native_tcs = bool(msg.get("tool_calls"))
+                tool_imgs: list[str] = []
+                tool_summaries: list[str] = []
+                for tc in allowed:
+                    res = await asyncio.to_thread(ex.execute, tc, turn, False)
+                    tool_calls_used += 1
+                    tool_summaries.append(res.message)
+                    if res.ok:
+                        tool_imgs.append(_pil_to_data_url(ex._current, max_image_side))
+                    if tc.call_id or has_native_tcs:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": str(tc.call_id or ""),
+                            "content": res.message,
+                        })
+                for tc in skipped:
+                    if tc.call_id or has_native_tcs:
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": str(tc.call_id or ""),
+                            "content": "Skipped (tool call cap reached).",
+                        })
+
+                is_final_turn = turn >= max_turns - 1 or tool_calls_used >= max_tool_calls
+                note_lines = list(tool_summaries)
+                if is_final_turn:
+                    note_lines.append(
+                        "FINAL TURN: Tool calls are now disabled. Return ONLY your final answer in the exact requested format."
+                    )
+                else:
+                    note_lines.append("Inspect the updated view(s) and continue, or output your final answer now.")
+                user_parts: list[dict[str, Any]] = [{"type": "text", "text": "\n".join(note_lines).strip()}]
+                for u in tool_imgs:
+                    user_parts.append({"type": "image_url", "image_url": {"url": u}})
+                messages.append({"role": "user", "content": user_parts})
+                continue
+
+            raw_content = msg.get("content")
+            if isinstance(raw_content, list):
+                final_answer = "\n".join(
+                    str(p.get("text") or "") for p in raw_content if isinstance(p, dict) and p.get("type") == "text"
+                ).strip()
+            else:
+                final_answer = str(raw_content or "").strip()
             break
 
         return {
@@ -545,12 +705,15 @@ def run_external_eval(
     ocrbench_max_samples: int = 240,
     hrbench_splits: str = "4k,8k",
     hrbench_cycles: int = 1,
+    openai_base_url: str = "",
+    openai_api_key: str = "",
     llm_judge_base_url: str = "",
     llm_judge_model: str = "Qwen3.5-9B",
     llm_judge_api_key: str = "",
+    offline: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Run OCRBench v2 / v2.2 and/or HR-Bench OCR on a Tinker or Fireworks model/checkpoint."""
+    """Run OCRBench v2 / v2.2 and/or HR-Bench OCR on a Tinker, Fireworks, or OpenAI-compatible model/checkpoint."""
     for p in ("/opt/veriread", "/opt/fw_cookbook"):
         if p not in sys.path:
             sys.path.insert(0, p)
@@ -581,6 +744,9 @@ def run_external_eval(
     fw_sampling_client = None
     fw_tokenizer = None
     fw_api_key = os.environ.get("FIREWORKS_API_KEY", "")
+    oai_url = ""
+    oai_key = ""
+    oai_model = ""
 
     if backend == "tinker":
         import tinker
@@ -623,8 +789,25 @@ def run_external_eval(
         fw_sampling_client = svc.create_sampling_client(model_path=snapshot, tokenizer=fw_tokenizer)
         fw_sampler = fw_sampling_client.deployment_sampler
         print(f"[ext-eval] Fireworks sampling client ready (model={mname}, ckpt={checkpoint or 'BASE'}, session={fw_session_name})", flush=True)
+    elif backend == "openai":
+        oai_model = model_name or "gpt-4o"
+        summary["model_name"] = oai_model
+        raw_url = (openai_base_url or os.environ.get("OPENAI_BASE_URL") or "").strip()
+        if not raw_url:
+            if os.environ.get("OPENROUTER_API_KEY") and not (openai_api_key or os.environ.get("OPENAI_API_KEY")):
+                raw_url = "https://openrouter.ai/api/v1/chat/completions"
+            else:
+                raw_url = "https://api.openai.com/v1/chat/completions"
+        oai_url = raw_url if raw_url.endswith("/chat/completions") else f"{raw_url.rstrip('/')}/chat/completions"
+        oai_key = (
+            openai_api_key
+            or os.environ.get("OPENAI_API_KEY")
+            or os.environ.get("OPENROUTER_API_KEY")
+            or "EMPTY"
+        )
+        print(f"[ext-eval] OpenAI-compatible client ready (model={oai_model}, url={oai_url})", flush=True)
     else:
-        raise ValueError(f"Unsupported backend {backend!r}; expected 'tinker' or 'fireworks'")
+        raise ValueError(f"Unsupported backend {backend!r}; expected 'tinker', 'fireworks', or 'openai'")
 
     async def _infer_one(im: Any, prompt: str) -> dict[str, Any]:
         if backend == "tinker":
@@ -633,6 +816,20 @@ def run_external_eval(
                 prompt,
                 sampling_client=tinker_client,
                 renderer=tinker_renderer,
+                enable_tools=enable_tools,
+                max_turns=max_turns,
+                max_tool_calls=max_tool_calls,
+                max_tokens=max_tokens,
+                max_image_side=max_image_side,
+                temperature=temperature,
+            )
+        if backend == "openai":
+            return await _run_single_item_openai(
+                im,
+                prompt,
+                api_url=oai_url,
+                api_key=oai_key,
+                model_name=oai_model,
                 enable_tools=enable_tools,
                 max_turns=max_turns,
                 max_tool_calls=max_tool_calls,
@@ -836,7 +1033,8 @@ def run_external_eval(
                 "--output_path", str(scored_path),
                 "--workers", "8",
             ]
-            if llm_judge_base_url:
+            use_llm_judge = bool(llm_judge_base_url) and not offline
+            if use_llm_judge:
                 eval_env["LLM_JUDGE_BASE_URL"] = llm_judge_base_url
                 eval_env["LLM_JUDGE_MODEL"] = llm_judge_model
                 eval_env["LLM_JUDGE_API_KEY"] = llm_judge_api_key or "EMPTY"
@@ -865,8 +1063,8 @@ def run_external_eval(
             summary["ocrbench_v2_2"] = {
                 "n": len(pred_records),
                 "lang": ocrbench_lang,
-                "offline_judge": not bool(llm_judge_base_url),
-                "llm_judge_model": llm_judge_model if llm_judge_base_url else None,
+                "offline_judge": not use_llm_judge,
+                "llm_judge_model": llm_judge_model if use_llm_judge else None,
                 "official_summary": official_summary,
                 "mean_tools": mean_tools,
                 "official_stdout": score_proc.stdout,
@@ -903,9 +1101,12 @@ def main(
     ocrbench_max_samples: int = 240,
     hrbench_splits: str = "4k,8k",
     hrbench_cycles: int = 1,
+    openai_base_url: str = "",
+    openai_api_key: str = "",
     llm_judge_base_url: str = "",
     llm_judge_model: str = "Qwen3.5-9B",
     llm_judge_api_key: str = "",
+    offline: bool = False,
     seed: int = 42,
     detach: bool = False,
 ) -> None:
@@ -927,9 +1128,12 @@ def main(
         ocrbench_max_samples=ocrbench_max_samples,
         hrbench_splits=hrbench_splits,
         hrbench_cycles=hrbench_cycles,
+        openai_base_url=openai_base_url,
+        openai_api_key=openai_api_key,
         llm_judge_base_url=llm_judge_base_url,
         llm_judge_model=llm_judge_model,
         llm_judge_api_key=llm_judge_api_key,
+        offline=offline,
         seed=seed,
     )
     if detach:

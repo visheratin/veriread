@@ -500,41 +500,41 @@ def _score_unit_tests(prediction: str, unit_tests: dict[str, Any]) -> tuple[floa
 
 def _unmap_box_from_view(
     box: tuple[float, float, float, float],
-    orient_ops: list[tuple[str, Any]],
+    orient_mat: tuple[float, float, float, float],
 ) -> tuple[float, float, float, float]:
-    """Map a [0, 100] box from the current rotated/flipped view back to the initial task frame."""
-    if not orient_ops:
+    """Map a [0, 100] box from the active rotated/flipped view back to the initial task frame via M^T."""
+    if orient_mat == (1.0, 0.0, 0.0, 1.0):
         return box
+    m00, m01, m10, m11 = orient_mat
     x0, y0, x1, y1 = box
     pts: list[tuple[float, float]] = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
-    for op, arg in reversed(orient_ops):
-        if op == "flip":
-            if arg == "vertical":
-                pts = [(x, 100.0 - y) for x, y in pts]
-            else:
-                pts = [(100.0 - x, y) for x, y in pts]
-        elif op == "rotate":
-            ang = float(arg) % 360.0
-            if abs(ang) < 1e-6:
-                continue
-            elif abs(ang - 90.0) < 1e-6:
-                # Forward 90 CW: (x, y) -> (100 - y, x) => inverse: (u, v) -> (v, 100 - u)
-                pts = [(v, 100.0 - u) for u, v in pts]
-            elif abs(ang - 180.0) < 1e-6:
-                pts = [(100.0 - u, 100.0 - v) for u, v in pts]
-            elif abs(ang - 270.0) < 1e-6:
-                # Forward 270 CW: (x, y) -> (y, 100 - x) => inverse: (u, v) -> (100 - v, u)
-                pts = [(100.0 - v, u) for u, v in pts]
-            else:
-                rad = math.radians(-ang)
-                c, s = math.cos(rad), math.sin(rad)
-                pts = [
-                    (50.0 + (u - 50.0) * c - (v - 50.0) * s, 50.0 + (u - 50.0) * s + (v - 50.0) * c)
-                    for u, v in pts
-                ]
-    xs = [max(0.0, min(100.0, p[0])) for p in pts]
-    ys = [max(0.0, min(100.0, p[1])) for p in pts]
+    # Forward maps centered (x-50, y-50) -> M @ (x-50, y-50); orthogonal inverse is M^T
+    inv_pts = [
+        (
+            50.0 + m00 * (u - 50.0) + m10 * (v - 50.0),
+            50.0 + m01 * (u - 50.0) + m11 * (v - 50.0),
+        )
+        for u, v in pts
+    ]
+    xs = [max(0.0, min(100.0, p[0])) for p in inv_pts]
+    ys = [max(0.0, min(100.0, p[1])) for p in inv_pts]
     return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _target_undo_orient_mat(image_transform: str | None) -> tuple[float, float, float, float] | None:
+    if not image_transform:
+        return None
+    from .tools import flip_orient_mat, rot_orient_mat
+
+    if image_transform == "rot90":
+        return rot_orient_mat(270.0)
+    if image_transform == "rot180":
+        return rot_orient_mat(180.0)
+    if image_transform == "rot270":
+        return rot_orient_mat(90.0)
+    if image_transform == "mirror_h":
+        return flip_orient_mat("horizontal")
+    return None
 
 
 def _compute_grounded_tool_bonus(
@@ -548,9 +548,9 @@ def _compute_grounded_tool_bonus(
       - No positive tool bonuses (eliminates placebo tool farming).
       - Failed calls (-0.03), duplicate calls (-0.04), empty crops (-0.015), and excessive/spam
         calls incur penalties.
-      - Cumulative orientation tracking: multiple rotate_view/flip_view calls compose so e.g.
-        two rotate_view(90) calls count as fixing a 180-deg rotation, and subsequent crop boxes
-        are mapped back through the inverse rotation/flip before spatial intersection checks.
+      - Exact O(2) cumulative orientation tracking: compositions of rotate_view and flip_view
+        (including dihedral equivalences like rotate_view(180) + flip_view('vertical') == mirror_h)
+        compose properly, and subsequent crop boxes are unmapped via M^T before spatial checks.
       - Auxiliary tools (enhance_view, grid_overlay, draw_ruler, mask_region) are capped at
         1 free call per tool type (max 2 total) so repeated aux spam is penalized.
     """
@@ -566,11 +566,17 @@ def _compute_grounded_tool_bonus(
     if not hist:
         return round(penalty, 4), {"tool_calls": n_calls}
 
+    from .tools import compose_orient_mat, flip_orient_mat, rot_orient_mat
+
     # Build target spatial boxes (evidence/region preferred, else all GT line boxes)
     target_boxes: list[tuple[float, float, float, float]] = []
     if task.metadata.get("evidence_box_norm100"):
         b = task.metadata["evidence_box_norm100"]
         target_boxes.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
+    elif task.metadata.get("evidence_boxes_norm100"):
+        for b in task.metadata["evidence_boxes_norm100"]:
+            if isinstance(b, (list, tuple)) and len(b) == 4:
+                target_boxes.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
     elif task.metadata.get("region_norm100"):
         b = task.metadata["region_norm100"]
         target_boxes.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
@@ -579,8 +585,19 @@ def _compute_grounded_tool_bonus(
             bb = polygon_to_bbox(ln.polygon)
             if bb:
                 target_boxes.append(bb)
+    elif task.metadata.get("gt_boxes_norm100"):
+        for b in task.metadata["gt_boxes_norm100"]:
+            if isinstance(b, (list, tuple)) and len(b) == 4:
+                target_boxes.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
+
+    page_text_boxes: list[tuple[float, float, float, float]] = list(target_boxes)
+    if task.metadata.get("gt_boxes_norm100"):
+        for b in task.metadata["gt_boxes_norm100"]:
+            if isinstance(b, (list, tuple)) and len(b) == 4:
+                page_text_boxes.append((float(b[0]), float(b[1]), float(b[2]), float(b[3])))
 
     grounded_hits = 0
+    search_text_crops = 0
     aux_useful = 0
     aux_per_tool: dict[str, int] = {}
     empty_crops = 0
@@ -588,12 +605,17 @@ def _compute_grounded_tool_bonus(
     failed_calls = 0
     fixed_orientation = False
     orient_steps_used = 0
-    cum_rot = 0.0
-    cum_hflip = False
-    cum_vflip = False
-    orient_ops: list[tuple[str, Any]] = []
+    orient_mat: tuple[float, float, float, float] = (1.0, 0.0, 0.0, 1.0)
+    target_mat = _target_undo_orient_mat(task.image_transform)
+    cos_tol = 2.0 * math.cos(math.radians(15.0))
 
-    tr_meta = TRANSFORM_METADATA.get(task.image_transform) if task.image_transform else None
+    def _matches_target(cur: tuple[float, float, float, float], tgt: tuple[float, float, float, float]) -> bool:
+        det_cur = cur[0] * cur[3] - cur[1] * cur[2]
+        det_tgt = tgt[0] * tgt[3] - tgt[1] * tgt[2]
+        if det_cur * det_tgt <= 0.0:
+            return False
+        tr = cur[0] * tgt[0] + cur[1] * tgt[1] + cur[2] * tgt[2] + cur[3] * tgt[3]
+        return tr >= cos_tol
 
     for rec in hist:
         if not rec.ok:
@@ -605,45 +627,39 @@ def _compute_grounded_tool_bonus(
             penalty -= 0.04
             continue
 
-        # Track cumulative orientation state
+        # Track cumulative O(2) orientation state
         if rec.name == "reset_view":
-            cum_rot = 0.0
-            cum_hflip = False
-            cum_vflip = False
-            orient_ops.clear()
+            orient_mat = (1.0, 0.0, 0.0, 1.0)
             continue
         if rec.name == "rotate_view":
             ang = float(rec.arguments.get("angle_deg", 0.0))
-            cum_rot = (cum_rot + ang) % 360.0
-            orient_ops.append(("rotate", ang))
-            if tr_meta and tr_meta["undo_tool"] == "rotate_view":
-                expected = float(tr_meta["undo_angle_deg"]) % 360.0
+            orient_mat = compose_orient_mat(rot_orient_mat(ang), orient_mat)
+            if target_mat is not None:
                 if not fixed_orientation:
                     orient_steps_used += 1
-                    if abs(cum_rot - expected) <= 15.0 or abs((cum_rot - expected + 360.0) % 360.0) <= 15.0:
+                    if _matches_target(orient_mat, target_mat):
                         fixed_orientation = True
                 continue
         if rec.name == "flip_view":
             direction = str(rec.arguments.get("direction", "horizontal")).lower()
-            if direction == "vertical":
-                cum_vflip = not cum_vflip
-            else:
+            if direction != "vertical":
                 direction = "horizontal"
-                cum_hflip = not cum_hflip
-            orient_ops.append(("flip", direction))
-            if tr_meta and tr_meta["undo_tool"] == "flip_view":
-                exp_dir = str(tr_meta["undo_direction"]).lower()
+            orient_mat = compose_orient_mat(flip_orient_mat(direction), orient_mat)
+            if target_mat is not None:
                 if not fixed_orientation:
                     orient_steps_used += 1
-                    if (exp_dir == "horizontal" and cum_hflip) or (exp_dir == "vertical" and cum_vflip):
+                    if _matches_target(orient_mat, target_mat):
                         fixed_orientation = True
                 continue
 
         # Check spatial box grounding (unmap box from active rotated/flipped view back to task frame)
-        if rec.box_norm100 is not None and rec.name != "mask_region" and target_boxes:
-            unmapped_box = _unmap_box_from_view(rec.box_norm100, orient_ops)
+        if rec.box_norm100 is not None and rec.name != "mask_region" and (target_boxes or page_text_boxes):
+            unmapped_box = _unmap_box_from_view(rec.box_norm100, orient_mat)
             if any(_boxes_intersect(unmapped_box, tb) for tb in target_boxes):
                 grounded_hits += 1
+            elif any(_boxes_intersect(unmapped_box, pb) for pb in page_text_boxes):
+                if search_text_crops < 2:
+                    search_text_crops += 1
             else:
                 empty_crops += 1
                 penalty -= 0.015
@@ -655,7 +671,7 @@ def _compute_grounded_tool_bonus(
                 aux_useful += 1
 
     # Gentle step-efficiency penalty for ungrounded/unnecessary calls
-    useful_calls = grounded_hits + (orient_steps_used if fixed_orientation else 0) + aux_useful
+    useful_calls = grounded_hits + search_text_crops + (orient_steps_used if fixed_orientation else 0) + aux_useful
     unnecessary_calls = max(0, n_calls - useful_calls - empty_crops - dup_calls - failed_calls)
     # Allow 1 exploratory call if nothing else was useful, except when all calls are ungrounded aux spam
     if useful_calls == 0 and unnecessary_calls > 0 and n_calls == 1:
@@ -696,7 +712,7 @@ _COLOR_FAMILY_ALIASES: dict[str, str] = {
 }
 _COLOR_WORD_RE = re.compile(r"\b(" + "|".join(_COLOR_FAMILY_ALIASES.keys()) + r")\b", re.IGNORECASE)
 _HEX_RE = re.compile(r"#[0-9A-Fa-f]{6}")
-_YES_NO_RE = re.compile(r"^(yes|no)(?:\b|$)", re.IGNORECASE)
+_YES_NO_RE = re.compile(r"^(?:(?:the\s+)?answer\s+is\s+)?(yes|no)(?:\b|$)", re.IGNORECASE)
 _ABSTENTION_EXACT_RE = re.compile(
     r"^(?:the answer is\s+)?(?:"
     r"unanswerable|none|n/?a|not\s+found|not\s+present|not\s+visible|not\s+shown|"
@@ -733,9 +749,10 @@ def _score_color_answer(pred_clean: str, expected_hex: str, expected_family: str
 
 
 def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> tuple[float, float]:
-    """Score edited lines locally so long pages don't create a 1-typo cliff while blocking draft echoing."""
+    """Score edited lines locally so long pages don't create a 1-typo cliff while blocking draft echoing, hedging, and truncation."""
     final_sim = _text_sim(pr_txt, clean_txt)
     draft_compact = _norm_compact(draft_txt)
+    clean_compact = _norm_compact(clean_txt)
     pr_compact = _norm_compact(pr_txt)
     # Echoing the draft with any whitespace/line-break reformatting must never earn edit credit
     if pr_compact == draft_compact:
@@ -744,12 +761,24 @@ def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> 
     draft_lines = draft_txt.splitlines()
     clean_lines = clean_txt.splitlines()
     pr_lines = pr_txt.splitlines()
+    len_diff = abs(len(pr_compact) - len(clean_compact))
 
     changed_indices = [
         i for i in range(min(len(draft_lines), len(clean_lines)))
         if _norm_compact(draft_lines[i]) != _norm_compact(clean_lines[i])
     ]
     if len(draft_lines) == len(clean_lines) and changed_indices:
+        ref_line_len = max(
+            8.0,
+            sum(len(_norm_compact(clean_lines[i])) for i in changed_indices) / float(len(changed_indices)),
+        )
+        exp_delta: dict[str, int] = {}
+        for idx in changed_indices:
+            cc = _norm_compact(clean_lines[idx])
+            dc = _norm_compact(draft_lines[idx])
+            if cc != dc:
+                exp_delta[cc] = exp_delta.get(cc, 0) + 1
+
         line_fixes: list[float] = []
         used_global_fallback = False
         for idx in changed_indices:
@@ -758,17 +787,19 @@ def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> 
             d_comp = _norm_compact(d_ln)
             c_comp = _norm_compact(c_ln)
             d_err = max(1e-6, 1.0 - _text_sim(d_ln, c_ln))
-            # Prefer aligned line index; if line breaks differ, require actual net replacement
-            # (corrected line count increased AND corrupted line count decreased) to block short-line collisions.
+            # Prefer aligned line index; if line breaks differ (e.g. space-unwrapped prediction),
+            # require preserved total length and no extra candidate lines to block confusable hedging & truncation.
             if len(pr_lines) == len(clean_lines):
                 p_sim = _text_sim(pr_lines[idx], c_ln)
             elif (
                 c_comp
-                and pr_compact.count(c_comp) > draft_compact.count(c_comp)
+                and len_diff <= max(6.0, 0.45 * ref_line_len)
+                and len(pr_lines) <= len(clean_lines)
+                and pr_compact.count(c_comp) >= draft_compact.count(c_comp) + exp_delta.get(c_comp, 1)
                 and (not d_comp or pr_compact.count(d_comp) < draft_compact.count(d_comp))
             ):
                 p_sim = 1.0
-            else:
+            elif len(pr_lines) <= len(clean_lines) and len_diff <= max(8.0, 0.55 * ref_line_len):
                 lo = max(0, idx - 3)
                 hi = min(len(pr_lines), idx + 4)
                 window = pr_lines[lo:hi]
@@ -777,10 +808,18 @@ def _score_verify_correct_local(draft_txt: str, clean_txt: str, pr_txt: str) -> 
                 else:
                     used_global_fallback = True
                     break
+            else:
+                used_global_fallback = True
+                break
             p_err = max(0.0, 1.0 - p_sim)
             line_fixes.append(max(0.0, min(1.0, (d_err - p_err) / d_err)))
+
         if not used_global_fallback and line_fixes:
             edit_fix = sum(line_fixes) / len(line_fixes)
+            if len_diff > 0.5 * ref_line_len:
+                edit_fix *= max(0.0, 1.0 - (len_diff - 0.5 * ref_line_len) / ref_line_len)
+            preserve_gate = min(1.0, max(0.0, (final_sim - 0.50) / 0.45))
+            edit_fix *= preserve_gate
             return edit_fix, final_sim
 
     draft_sim = _text_sim(draft_txt, clean_txt)
@@ -825,7 +864,7 @@ class RewardEngine:
             )
 
         is_json_fmt = task.output_format in (
-            "json_lines", "json_blocks", "json_dynamic", "json_schema_strict", "json_canonical", "vqa_json"
+            "json_lines", "json_blocks", "json_pixels", "json_dynamic", "json_schema_strict", "json_canonical", "vqa_json"
         )
         is_loop, loop_pen = detect_repetition_loop(prediction, is_structured_json=is_json_fmt)
         if is_loop:
@@ -1111,6 +1150,35 @@ class RewardEngine:
 
         return (sum(scores) / len(scores)) if scores else 1.0
 
+    @staticmethod
+    def _extract_vqa_number(pred_clean: str, allow_float: bool = True) -> float | None:
+        cleaned = re.sub(r"[*_`~]", "", pred_clean)
+        cleaned = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", cleaned).strip(" \"'.,!?;:")
+        num_pat = r"-?\d+(?:\.\d+)?"
+        all_nums = re.findall(num_pat, cleaned)
+        if not all_nums:
+            return None
+        chosen = all_nums[0]
+        if len(all_nums) > 1:
+            cue_matches = re.findall(
+                rf"\b(?:final\s+answer|answer|total|result|sum|difference|range|maximum|minimum|max|min|count)\s*(?:is|:|=)\s*[$€£¥]?\s*({num_pat})",
+                cleaned,
+                flags=re.IGNORECASE,
+            )
+            if cue_matches:
+                chosen = cue_matches[-1]
+            else:
+                eq_m = re.search(rf"[=:]\s*[$€£¥]?\s*({num_pat})\s*[%a-zA-Z]*\s*$", cleaned)
+                if eq_m:
+                    chosen = eq_m.group(1)
+        try:
+            fval = float(chosen)
+        except ValueError:
+            return None
+        if not allow_float and abs(fval - round(fval)) > 1e-6:
+            return None
+        return fval
+
     def _score_vqa(
         self,
         task: TaskSpec,
@@ -1124,7 +1192,7 @@ class RewardEngine:
         kind = vqa.get("kind", "text")
         ans = str(vqa.get("answer", ""))
         pred = _norm_str(prediction)
-        pred_clean = pred.strip(" \"'`.,!?;:")
+        pred_clean = pred.strip(" \"'`.,!?;:*_~")
 
         r = 0.0
         fmt_r = 1.0 if pred_clean else 0.0
@@ -1132,14 +1200,16 @@ class RewardEngine:
         extra_det: dict[str, Any] = {}
 
         if kind == "yes_no":
+            has_yes = bool(re.search(r"\byes\b", pred_clean, re.IGNORECASE))
+            has_no = bool(re.search(r"\bno\b", pred_clean, re.IGNORECASE))
             m = _YES_NO_RE.match(pred_clean)
-            if m:
+            if m and not (has_yes and has_no):
                 r = 1.0 if m.group(1).lower() == ans.lower() else 0.0
 
         elif kind == "int":
-            m = re.search(r"-?\d+", pred_clean)
-            if m:
-                val = int(m.group(0))
+            fval = self._extract_vqa_number(pred_clean, allow_float=False)
+            if fval is not None:
+                val = int(round(fval))
                 target_int = int(ans)
                 tol = int(vqa.get("tol", 0))
                 if val == target_int:
@@ -1148,10 +1218,8 @@ class RewardEngine:
                     r = 0.6
 
         elif kind == "float":
-            cleaned_num = pred_clean.replace(",", "")
-            m = re.search(r"-?\d+(?:\.\d+)?", cleaned_num)
-            if m:
-                val = float(m.group(0))
+            val = self._extract_vqa_number(pred_clean, allow_float=True)
+            if val is not None:
                 target_f = float(vqa.get("answer_float", ans))
                 tol = float(vqa.get("tol", 0.01))
                 if abs(val - target_f) <= max(tol, 1e-4):

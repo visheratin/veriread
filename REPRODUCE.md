@@ -61,12 +61,13 @@ All external evaluations use the full **OCRBench v2.2 Public** benchmark (`ling9
 ### A. Fireworks RL (`Inkling-2-Small`, Modal CPU + Fireworks GPU)
 
 ```bash
-MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_train_fireworks.py \
-  --model accounts/fireworks/models/inkling-2-small \
+MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run --detach examples/modal_train_fireworks.py \
+  --mode train \
+  --base-model accounts/fireworks/models/inkling-2-small \
   --training-tier free \
   --dataset-root visheratin/veriread \
-  --batch-size 16 \
-  --group-size 8 \
+  --prompt-groups-per-step 16 \
+  --completions-per-prompt 8 \
   --max-turns 8 \
   --max-completion-tokens 10240 \
   --eval-max-completion-tokens 16384 \
@@ -77,7 +78,8 @@ MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_train_fireworks.py 
 ### B. Tinker RL (`Inkling-2-Mini`, Modal CPU + Tinker GPU)
 
 ```bash
-MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_train_tinker.py \
+MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run --detach examples/modal_train_tinker.py \
+  --mode train \
   --model-name "thinkingmachines/Inkling-2-Mini:peft:65536:free" \
   --dataset-root visheratin/veriread \
   --batch-size 16 \
@@ -98,12 +100,15 @@ MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_train_tinker.py \
 # Evaluate a Fireworks base model or trained checkpoint on full OCRBench v2.2 (2,605 samples)
 MODAL_IMAGE_BUILDER_VERSION=2025.06 modal run examples/modal_eval_external.py \
   --backend fireworks \
-  --model accounts/fireworks/models/inkling-2-small \
+  --model-name accounts/fireworks/models/inkling-2-small \
   --benchmark ocrbench_v2_2 \
-  --max-samples 0 \
+  --ocrbench-lang all \
+  --ocrbench-max-samples 0 \
+  --max-turns 8 \
   --max-tokens 16384 \
+  --temperature 1.0 \
   --offline \
   --detach
 ```
 
-Pass `--backend tinker --model-name <tinker_model_or_checkpoint>` to evaluate Tinker checkpoints with the exact same evaluator.
+Pass `--backend tinker --model-name <tinker_model> [--checkpoint <tinker_sampler_path>]` or `--backend openai --model-name <model> [--openai-base-url <url>]` to evaluate Tinker checkpoints or OpenAI-compatible VLM endpoints with the exact same evaluator.

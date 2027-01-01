@@ -156,9 +156,9 @@ def _load_default_dataset() -> OCRDataset:
 
     p = Path(spec)
     if p.is_file() and p.suffix == ".jsonl":
-        ds = OCRDataset.from_manifest_jsonl(p)
-        if max_samples is not None:
-            ds = OCRDataset(ds.samples[:max_samples])
+        ds = OCRDataset.from_manifest_jsonl(p, split=split or None, max_samples=max_samples)
+        if len(ds) == 0 and split:
+            ds = OCRDataset.from_manifest_jsonl(p, max_samples=max_samples)
     elif p.is_dir() and (p / "data").is_dir():
         ds = OCRDataset.from_hf_local_mirror(p, split=split or None, max_samples=max_samples)
     else:

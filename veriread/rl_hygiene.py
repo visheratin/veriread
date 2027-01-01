@@ -16,6 +16,20 @@ if TYPE_CHECKING:
 
 
 _CONSEC_REPEAT_RE = re.compile(r"(.{16,80}?)\1{4,}", re.DOTALL)
+_FENCE_ONLY_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
+
+
+def _has_repeated_json_items(node: Any) -> bool:
+    if isinstance(node, list):
+        if len(node) >= 8 and any(isinstance(x, (dict, str)) for x in node):
+            ser = [json.dumps(x, sort_keys=True, ensure_ascii=False) for x in node]
+            _, cnt = Counter(ser).most_common(1)[0]
+            if cnt >= 6 and (cnt / len(ser)) >= 0.50:
+                return True
+        return any(_has_repeated_json_items(x) for x in node if isinstance(x, (dict, list)))
+    if isinstance(node, dict):
+        return any(_has_repeated_json_items(v) for v in node.values() if isinstance(v, (dict, list)))
+    return False
 
 
 def detect_repetition_loop(text: str, is_structured_json: bool = False) -> tuple[bool, float]:
@@ -37,16 +51,13 @@ def detect_repetition_loop(text: str, is_structured_json: bool = False) -> tuple
 
     if is_structured_json:
         # For JSON outputs, only flag if identical non-trivial lines repeat heavily AND it's not valid JSON
-        # or if identical JSON objects repeat >= 6 times (>50% of items).
+        # or if identical JSON objects/strings repeat >= 6 times (>=50% of items).
+        m_fence = _FENCE_ONLY_RE.match(s)
+        s_json = m_fence.group(1) if m_fence else s
         try:
-            obj = json.loads(s)
-            if isinstance(obj, dict):
-                for v in obj.values():
-                    if isinstance(v, list) and len(v) >= 8:
-                        ser = [json.dumps(x, sort_keys=True, ensure_ascii=False) for x in v]
-                        _, cnt = Counter(ser).most_common(1)[0]
-                        if cnt >= 6 and (cnt / len(ser)) >= 0.50:
-                            return True, 0.20
+            obj = json.loads(s_json)
+            if _has_repeated_json_items(obj):
+                return True, 0.20
             return False, 0.0
         except Exception:
             # Truncated / broken JSON with runaway loop falls through to text checks
@@ -82,6 +93,7 @@ def build_turn_loss_masks(
     `tokenizer` (returns concatenated `input_ids` and token-level `loss_mask`).
     """
     turn_masks: list[dict[str, Any]] = []
+    template_msgs: list[dict[str, Any]] = []
     for idx, msg in enumerate(messages):
         role = str(msg.get("role") or "")
         is_trainable = role == "assistant"
@@ -103,6 +115,10 @@ def build_turn_loss_masks(
             "char_len": len(text_repr),
             "text": text_repr,
         })
+        t_msg: dict[str, Any] = {"role": role, "content": text_repr}
+        if msg.get("tool_call_id"):
+            t_msg["tool_call_id"] = msg["tool_call_id"]
+        template_msgs.append(t_msg)
 
     out: dict[str, Any] = {
         "turn_masks": turn_masks,
@@ -111,14 +127,75 @@ def build_turn_loss_masks(
     }
 
     if tokenizer is not None:
-        input_ids: list[int] = []
-        loss_mask: list[int] = []
-        for tm in turn_masks:
-            toks = tokenizer.encode(tm["text"], add_special_tokens=False)
-            input_ids.extend(toks)
-            loss_mask.extend([tm["loss_mask"]] * len(toks))
-        out["input_ids"] = input_ids
-        out["loss_mask"] = loss_mask
+        used_chat_template = False
+        if (
+            template_msgs
+            and hasattr(tokenizer, "apply_chat_template")
+            and getattr(tokenizer, "chat_template", None)
+        ):
+            try:
+                input_ids: list[int] = []
+                loss_mask: list[int] = []
+                prev_ids: list[int] = []
+                monotonic = True
+                for idx, tm in enumerate(turn_masks):
+                    cur_ids = list(
+                        tokenizer.apply_chat_template(
+                            template_msgs[: idx + 1],
+                            tokenize=True,
+                            add_generation_prompt=False,
+                        )
+                    )
+                    if len(cur_ids) < len(prev_ids) or cur_ids[: len(prev_ids)] != prev_ids:
+                        monotonic = False
+                        break
+                    if tm["loss_mask"] == 1 and idx > 0:
+                        try:
+                            prompt_ids = list(
+                                tokenizer.apply_chat_template(
+                                    template_msgs[:idx],
+                                    tokenize=True,
+                                    add_generation_prompt=True,
+                                )
+                            )
+                        except Exception:
+                            prompt_ids = prev_ids
+                        if (
+                            len(prompt_ids) >= len(prev_ids)
+                            and len(prompt_ids) <= len(cur_ids)
+                            and cur_ids[: len(prompt_ids)] == prompt_ids
+                        ):
+                            hdr_delta = prompt_ids[len(prev_ids) :]
+                            gen_delta = cur_ids[len(prompt_ids) :]
+                            input_ids.extend(hdr_delta)
+                            loss_mask.extend([0] * len(hdr_delta))
+                            input_ids.extend(gen_delta)
+                            loss_mask.extend([1] * len(gen_delta))
+                        else:
+                            delta = cur_ids[len(prev_ids) :]
+                            input_ids.extend(delta)
+                            loss_mask.extend([1] * len(delta))
+                    else:
+                        delta = cur_ids[len(prev_ids) :]
+                        input_ids.extend(delta)
+                        loss_mask.extend([tm["loss_mask"]] * len(delta))
+                    prev_ids = cur_ids
+                if monotonic:
+                    out["input_ids"] = input_ids
+                    out["loss_mask"] = loss_mask
+                    used_chat_template = True
+            except Exception:
+                used_chat_template = False
+
+        if not used_chat_template:
+            input_ids = []
+            loss_mask = []
+            for tm in turn_masks:
+                toks = tokenizer.encode(tm["text"], add_special_tokens=False)
+                input_ids.extend(toks)
+                loss_mask.extend([tm["loss_mask"]] * len(toks))
+            out["input_ids"] = input_ids
+            out["loss_mask"] = loss_mask
 
     return out
 
@@ -235,17 +312,31 @@ async def run_episode_async(
             break
 
         obs = res.observation
-        for fb in obs.tool_feedback:
-            if fb.get("call_id"):
+        raw_tcs = msg.get("tool_calls") if isinstance(msg, dict) else None
+        if isinstance(raw_tcs, list) and raw_tcs:
+            fb_by_id = {str(fb["call_id"]): fb for fb in obs.tool_feedback if fb.get("call_id")}
+            unmatched_fbs = [fb for fb in obs.tool_feedback if not fb.get("call_id")]
+            for tc in raw_tcs:
+                tc_id = str((tc or {}).get("id") or "")
+                if tc_id and tc_id in fb_by_id:
+                    fb_msg = fb_by_id[tc_id]["message"]
+                elif not tc_id and unmatched_fbs:
+                    fb_msg = unmatched_fbs.pop(0)["message"]
+                else:
+                    fb_msg = "Skipped (tool call cap reached)."
                 messages.append({
                     "role": "tool",
-                    "tool_call_id": fb["call_id"],
-                    "content": fb["message"],
+                    "tool_call_id": tc_id,
+                    "content": fb_msg,
                 })
-            user_parts: list[dict[str, Any]] = [{"type": "text", "text": f"{fb['message']}\n{obs.user_prompt}"}]
+
+        summary_msgs = [fb["message"] for fb in obs.tool_feedback if fb.get("message")]
+        combined_text = "\n".join([*summary_msgs, obs.user_prompt]).strip()
+        user_parts: list[dict[str, Any]] = [{"type": "text", "text": combined_text}]
+        for fb in obs.tool_feedback:
             if fb.get("image_data_url"):
                 user_parts.append({"type": "image_url", "image_url": {"url": fb["image_data_url"]}})
-            messages.append({"role": "user", "content": user_parts})
+        messages.append({"role": "user", "content": user_parts})
 
     episode = {
         "model": model,

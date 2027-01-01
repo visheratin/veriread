@@ -15,13 +15,13 @@ Setup:
 
 Usage:
     # 1. Sync image dataset + GT into persistent Modal Volume (run once)
-    modal run ocr_rl_env/examples/modal_train_tinker.py --mode sync
+    modal run examples/modal_train_tinker.py --mode sync
 
     # 2. Quick 2-batch end-to-end smoke test on Inkling-2-Mini
-    modal run ocr_rl_env/examples/modal_train_tinker.py --mode smoke
+    modal run examples/modal_train_tinker.py --mode smoke
 
     # 3. Full detached RL training run (up to 24h per job)
-    modal run --detach ocr_rl_env/examples/modal_train_tinker.py --mode train \
+    modal run --detach examples/modal_train_tinker.py --mode train \
         --num-batches 500 --batch-size 16 --group-size 8
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ import asyncio
 import os
 import sys
 from pathlib import Path
+from typing import Any
 
 import modal
 
@@ -57,6 +58,8 @@ image = (
         "tinker-cookbook",
         "tml-renderers",
         "chz",
+        "datasets>=2.20.0",
+        "pyarrow>=16.0.0",
         "huggingface_hub>=0.24.0",
         "hf_transfer>=0.1.8",
         "pydantic>=2.6.0",
@@ -185,6 +188,7 @@ def sync_dataset(
 )
 def train_rl(
     model_name: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    dataset_root: str = "/data/ocr-rl-data",
     renderer_name: str | None = None,
     thinking_effort: float | None = 0.9,
     training_efforts: str = "0.9",
@@ -198,6 +202,7 @@ def train_rl(
     group_size: int = 4,
     num_batches: int = 1000,
     max_tokens: int = 10240,
+    eval_max_tokens: int = 0,
     max_turns: int = 9,
     max_tool_calls: int = 8,
     enable_tools: bool = True,
@@ -225,19 +230,33 @@ def train_rl(
 ) -> dict:
     """Run multi-turn OCR RL training on Modal CPU using Tinker's GPU training API."""
     sys.path.insert(0, "/opt/ocr_rl_env")
+    import inspect
     import json
     import tinker
     from tinker_cookbook.rl import train
 
     from veriread.adapters.tinker_adapter import OCRRLDatasetBuilder
 
-    data_root = "/data/ocr-rl-data"
+    data_root = dataset_root or "/data/ocr-rl-data"
+    is_local_mirror = (Path(data_root) / "data").is_dir()
     eval_manifest: str | None = None
     if use_eval_manifest:
         if Path("/data/eval_manifest_305.jsonl").exists():
             eval_manifest = "/data/eval_manifest_305.jsonl"
         elif Path("/data/eval_manifest.jsonl").exists():
             eval_manifest = "/data/eval_manifest.jsonl"
+        elif not is_local_mirror and "/" in data_root and not Path(data_root).exists():
+            try:
+                from huggingface_hub import hf_hub_download
+
+                eval_manifest = hf_hub_download(
+                    repo_id=data_root,
+                    repo_type="dataset",
+                    filename="eval_manifest_305.jsonl",
+                    token=os.environ.get("HF_TOKEN"),
+                )
+            except Exception:
+                eval_manifest = None
     quality_flags = "/data/quality_flags.jsonl" if (use_quality_filter and Path("/data/quality_flags.jsonl").exists()) else None
     exclude_ids_path = "/data/test_set_305.json" if Path("/data/test_set_305.json").exists() else None
     log_path = f"/runs/{run_name}"
@@ -251,7 +270,7 @@ def train_rl(
 
     dataset_builder = OCRRLDatasetBuilder(
         dataset_root=data_root,
-        is_manifest_jsonl=False,
+        is_manifest_jsonl=data_root.endswith(".jsonl") and Path(data_root).is_file(),
         eval_manifest_path=eval_manifest,
         model_name=model_name,
         renderer_name=renderer_name,
@@ -279,7 +298,7 @@ def train_rl(
         quality_flags_path=quality_flags,
         exclude_sample_ids_path=exclude_ids_path,
         eval_transcript_log_path=f"{log_path}/eval_transcripts.jsonl",
-        gold_only=use_quality_filter,
+        gold_only=bool(quality_flags),
         adaptive_rebalance=adaptive_rebalance,
     )
 
@@ -316,7 +335,7 @@ def train_rl(
             print(f"[train_rl] Checkpoint probe failed ({exc}); using first candidate {candidates[0]}", flush=True)
             resolved_ckpt = candidates[0]
 
-    cfg = train.Config(
+    cfg_kwargs: dict[str, Any] = dict(
         recipe_name="veriread",
         learning_rate=learning_rate,
         num_substeps=num_substeps,
@@ -333,6 +352,13 @@ def train_rl(
         loss_fn=loss_fn,
         remove_constant_reward_groups=remove_constant_reward_groups,
     )
+    if eval_max_tokens > 0:
+        try:
+            if "eval_max_tokens" in inspect.signature(train.Config).parameters:
+                cfg_kwargs["eval_max_tokens"] = eval_max_tokens
+        except Exception:
+            pass
+    cfg = train.Config(**cfg_kwargs)
 
     print(
         f"[train_rl] Starting Tinker RL run '{run_name}' on {model_name} (ckpt={resolved_ckpt}) "
@@ -507,7 +533,7 @@ def build_eval_305(seed: int = 2026) -> dict:
 
     # 4. Generate 1 deterministic, high-signal eval task per test image across complexity tiers 0.35..0.95
     rng = random.Random(seed)
-    gen = TaskGenerator()
+    gen = TaskGenerator(dataset=full_ds, prompt_split="eval")
     tc_grid = [0.35, 0.52, 0.68, 0.80, 0.92]  # 5 complexity tiers across the 5 images per category
     per_cat_idx: dict[str, int] = {}
     specs = []
@@ -517,7 +543,7 @@ def build_eval_305(seed: int = 2026) -> dict:
         ci = per_cat_idx.get(sample.code, 0)
         per_cat_idx[sample.code] = ci + 1
         tc = tc_grid[ci % len(tc_grid)]
-        spec = gen.generate(sample, task_complexity=tc, rng=rng)
+        spec = gen.generate(sample, task_complexity=tc, rng=rng, prompt_split="eval")
         specs.append(spec.to_manifest_dict())
         task_counts[spec.task_type] += 1
         fmt_counts[spec.output_format] += 1
@@ -544,11 +570,13 @@ def main(
     mode: str = "smoke",
     codes: str = "",
     model_name: str = "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+    dataset_root: str = "/data/ocr-rl-data",
     run_name: str = "ocr-rl-inkling2-mini",
     batch_size: int = 8,
     group_size: int = 4,
     num_batches: int = 1000,
     max_tokens: int = 10240,
+    eval_max_tokens: int = 0,
     learning_rate: float = 5e-5,
     num_substeps: int = 1,
     kl_penalty_coef: float = 0.0,
@@ -575,11 +603,13 @@ def main(
     elif mode == "smoke":
         res = train_rl.remote(
             model_name=model_name,
+            dataset_root=dataset_root,
             run_name=f"{run_name}-smoke",
             batch_size=2,
             group_size=2,
             num_batches=2,
             max_tokens=max_tokens,
+            eval_max_tokens=eval_max_tokens,
             max_turns=4,
             max_tool_calls=3,
             single_turn_prob=single_turn_prob,
@@ -597,11 +627,13 @@ def main(
     elif mode == "train":
         call = train_rl.spawn(
             model_name=model_name,
+            dataset_root=dataset_root,
             run_name=run_name,
             batch_size=batch_size,
             group_size=group_size,
             num_batches=num_batches,
             max_tokens=max_tokens,
+            eval_max_tokens=eval_max_tokens,
             learning_rate=learning_rate,
             num_substeps=num_substeps,
             kl_penalty_coef=kl_penalty_coef,

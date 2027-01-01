@@ -354,13 +354,18 @@ class OCRMessageEnv(MessageEnv):
     async def initial_observation(self) -> list[dict[str, Any]]:
         import asyncio
 
+        tools_active = (
+            self.enable_tools
+            and self.max_turns > 1
+            and (self.max_tool_calls is None or self.max_tool_calls > 0)
+        )
         sys_prompt = (
             TOOL_SYSTEM_PROMPT
-            if self.enable_tools
+            if tools_active
             else "You are a precise OCR and visual document analysis engine. Follow the output format strictly."
         )
         prefix: list[dict[str, Any]]
-        if self.enable_tools and self.renderer is not None and hasattr(self.renderer, "create_conversation_prefix_with_tools"):
+        if tools_active and self.renderer is not None and hasattr(self.renderer, "create_conversation_prefix_with_tools"):
             prefix = list(self.renderer.create_conversation_prefix_with_tools(_tinker_tool_specs(), sys_prompt))
         else:
             prefix = [{"role": "system", "content": sys_prompt}]
@@ -398,8 +403,13 @@ class OCRMessageEnv(MessageEnv):
         self.history.append(message)
 
         # Handle unparsed tool calls surfaced by Tinker's renderer parser
+        tools_active = (
+            self.enable_tools
+            and self.max_turns > 1
+            and (self.max_tool_calls is None or self.max_tool_calls > 0)
+        )
         unparsed = message.get("unparsed_tool_calls") or []
-        tool_calls = _extract_tinker_tool_calls(message) if self.enable_tools else []
+        tool_calls = _extract_tinker_tool_calls(message) if tools_active else []
         if unparsed and not tool_calls:
             self._done = True
             err_reward = shape_training_reward(-0.1, scale=self.reward_scale) if self.shape_reward else -0.1
@@ -417,10 +427,10 @@ class OCRMessageEnv(MessageEnv):
             else 3
         )
 
-        # Multi-turn visual tool execution (offloaded to thread pool; skip unused base64 PNG encoding)
         if tool_calls and self._turn < self.max_turns and budget_remaining > 0:
             ex = await asyncio.to_thread(self._ensure_executor)
             allowed = tool_calls[: min(3, budget_remaining)]
+            skipped = tool_calls[len(allowed) :]
             turn_calls_log: list[dict[str, Any]] = []
             for tc in allowed:
                 res = await asyncio.to_thread(ex.execute, tc, self._turn, False)
@@ -443,6 +453,18 @@ class OCRMessageEnv(MessageEnv):
                 if tc.call_id:
                     tool_msg["tool_call_id"] = tc.call_id
                 self.history.append(tool_msg)
+
+            has_native_tcs = bool(message.get("tool_calls"))
+            for tc in skipped:
+                if tc.call_id or has_native_tcs:
+                    skip_msg: dict[str, Any] = {
+                        "role": "tool",
+                        "name": tc.name,
+                        "content": [{"type": "text", "text": "Skipped (tool call cap reached)."}],
+                    }
+                    if tc.call_id:
+                        skip_msg["tool_call_id"] = tc.call_id
+                    self.history.append(skip_msg)
 
             if self.transcript_log_path:
                 self._turn_trace.append({
@@ -495,17 +517,17 @@ class OCRMessageEnv(MessageEnv):
         self._turn_trace.clear()
         is_vqa = self.task.target_vqa is not None
         has_geom = (
-            self.task.output_format in ("json_canonical", "json_blocks")
+            self.task.output_format in ("json_canonical", "json_blocks", "json_pixels")
             or (
                 self.task.output_format in ("json_dynamic", "json_schema_strict")
                 and self.task.dynamic_spec is not None
                 and self.task.dynamic_spec.box_key is not None
             )
-            or self.task.task_type == "vqa_grounded"
+            or self.task.task_type in ("vqa_grounded", "spot_text")
         )
-        has_grouping = (not is_vqa) and self.task.output_format in ("json_canonical", "json_blocks", "xml_tagged", "markdown")
+        has_grouping = (not is_vqa) and self.task.output_format in ("json_canonical", "json_blocks")
         has_attr = (not is_vqa) and (
-            self.task.output_format == "json_canonical"
+            self.task.output_format in ("json_canonical", "json_blocks")
             or (
                 self.task.output_format in ("json_dynamic", "json_schema_strict")
                 and self.task.dynamic_spec is not None
@@ -514,6 +536,7 @@ class OCRMessageEnv(MessageEnv):
         )
         metrics: dict[str, float] = {
             "reward/total": float(rb.total),
+            "reward/base_total": float(rb.base_total),
             "reward/format": float(rb.format_reward),
             "reward/tool_bonus": float(rb.tool_bonus),
             "reward/length_penalty": float(rb.length_penalty),
@@ -728,8 +751,13 @@ class OCRRLDataset(RLDataset):
         self.eval_transcript_log_path = eval_transcript_log_path
         self.eval_size = max(0, int(eval_size))
         self._eval_passes_seen = 0
-        self._last_rebalance_line_count = 0
+        self._transcript_byte_offset = 0
+        self._pending_eval_lines: list[str] = []
         self._adaptive_active = False
+        self._task_gen = TaskGenerator(
+            dataset=self.dataset,
+            prompt_split="eval" if self.frozen_specs is not None else "train",
+        )
         self._adaptive: Any = None
         if self.adaptive_rebalance:
             from .fireworks_adapter import AdaptiveTaskSampler
@@ -738,6 +766,7 @@ class OCRRLDataset(RLDataset):
                 self.dataset,
                 num_rows=max(1, int(num_batches) * self.batch_size),
                 single_turn_prob=self.single_turn_prob,
+                negative_pool=self._task_gen.negative_pool,
             )
 
         if self.frozen_specs is not None:
@@ -745,34 +774,44 @@ class OCRRLDataset(RLDataset):
         else:
             self.num_batches = max(1, int(num_batches))
 
-        # Pre-shuffle sample indices deterministically so batches mix categories/sources
-        self._shuffled_indices = list(range(len(self.dataset)))
-        random.Random(self.seed).shuffle(self._shuffled_indices)
-        self._task_gen = TaskGenerator(
-            dataset=self.dataset,
-            prompt_split="eval" if self.frozen_specs is not None else "train",
-        )
-
     def _maybe_rebalance_from_eval_transcripts(self) -> None:
         if not self.adaptive_rebalance or self._adaptive is None:
             return
         if not self.eval_transcript_log_path or self.eval_size <= 0:
             return
         p = Path(self.eval_transcript_log_path)
-        if not p.exists():
-            return
         try:
-            lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            st = p.stat()
+        except FileNotFoundError:
+            return
         except Exception:
             return
+        if st.st_size < self._transcript_byte_offset:
+            self._transcript_byte_offset = 0
+            self._pending_eval_lines.clear()
+        if st.st_size > self._transcript_byte_offset:
+            try:
+                with open(p, "rb") as rf:
+                    rf.seek(self._transcript_byte_offset)
+                    raw_new = rf.read()
+                last_nl = raw_new.rfind(b"\n")
+                if last_nl >= 0:
+                    complete_bytes = raw_new[: last_nl + 1]
+                    self._transcript_byte_offset += last_nl + 1
+                    for ln in complete_bytes.decode("utf-8", errors="replace").splitlines():
+                        if ln.strip():
+                            self._pending_eval_lines.append(ln)
+            except Exception:
+                return
         min_new = max(1, int(0.8 * self.eval_size))
-        if len(lines) - self._last_rebalance_line_count < min_new:
+        if len(self._pending_eval_lines) < min_new:
             return
 
         from collections import defaultdict
         from .fireworks_adapter import complexity_bucket
 
-        chunk = lines[self._last_rebalance_line_count :]
+        chunk = list(self._pending_eval_lines)
+        self._pending_eval_lines.clear()
         if len(chunk) > self.eval_size:
             chunk = chunk[-self.eval_size :]
         task_scores: dict[str, list[float]] = defaultdict(list)
@@ -793,7 +832,6 @@ class OCRRLDataset(RLDataset):
 
         metrics = self._adaptive.update_from_eval(task_scores, complexity_scores)
         self._eval_passes_seen += 1
-        self._last_rebalance_line_count = len(lines)
         self._adaptive_active = True
         completed_passes = self._eval_passes_seen
         try:

@@ -113,6 +113,8 @@ class OCRDataset:
         quality_flags_path: str | Path | None = None,
         exclude_sample_ids: set[str] | None = None,
     ) -> "OCRDataset":
+        if max_samples is not None and max_samples <= 0:
+            return cls([])
         root = Path(repo_dir)
         data_root = root / "data"
         target_codes = codes or sorted(p.name for p in data_root.iterdir() if p.is_dir() and not p.name.startswith("C"))
@@ -194,7 +196,14 @@ class OCRDataset:
         return cls(samples)
 
     @classmethod
-    def from_manifest_jsonl(cls, manifest_path: str | Path, split: str | None = None) -> "OCRDataset":
+    def from_manifest_jsonl(
+        cls,
+        manifest_path: str | Path,
+        split: str | None = None,
+        max_samples: int | None = None,
+    ) -> "OCRDataset":
+        if max_samples is not None and max_samples <= 0:
+            return cls([])
         mp = Path(manifest_path)
         samples: list[OCRSample] = []
         with open(mp, encoding="utf-8") as f:
@@ -232,6 +241,8 @@ class OCRDataset:
                     complexity=comp,
                     split=sp,
                 ))
+                if max_samples is not None and len(samples) >= max_samples:
+                    break
         return cls(samples)
 
     @classmethod
@@ -242,8 +253,11 @@ class OCRDataset:
         cache_dir: str | Path | None = None,
         codes: set[str] | None = None,
         token: str | None = None,
+        max_samples: int | None = None,
     ) -> "OCRDataset":
         """Load directly from a Hugging Face Parquet dataset (e.g. `visheratin/veriread`)."""
+        if max_samples is not None and max_samples <= 0:
+            return cls([])
         from datasets import load_dataset  # type: ignore[import-not-found]
 
         hf_ds = load_dataset(repo_id, split=split, token=token)
@@ -264,7 +278,7 @@ class OCRDataset:
             img_p = img_cache / f"{sid}.png"
             if not img_p.exists():
                 img_obj.save(img_p)
-            raw_gt = row["annotation_json"]
+            raw_gt = row["annotation_json"] if "annotation_json" in row else row["gt"]
             d = json.loads(raw_gt) if isinstance(raw_gt, str) else raw_gt
             ann = OCRAnnotation.model_validate(d)
             meta = {
@@ -287,6 +301,8 @@ class OCRDataset:
                     split="test" if split == "test" else "train",
                 )
             )
+            if max_samples is not None and len(samples) >= max_samples:
+                break
         return cls(samples)
 
 

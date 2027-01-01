@@ -63,7 +63,7 @@ class DynamicSchemaSpec:
                 fields.append(f'"{self.box_key}": [x0, y0, x1, y1] ({scale_desc})')
         for ef in self.extra_fields:
             if ef == "colors":
-                fields.append('"colors": ["#RRGGBB", ...]')
+                fields.append('"colors": ["#RRGGBB", ...] | null')
             else:
                 fields.append(f'"{ef}": string | null')
         schema_str = f'{{"{self.root_key}": [{{' + ", ".join(fields) + "}]}"

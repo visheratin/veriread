@@ -473,8 +473,9 @@ def sync_task_pixel_size(task: TaskSpec, sent_size: tuple[int, int]) -> TaskSpec
 
     Inkling 2 and other native-pixel VLMs measure 1:1 physical pixels on the input image tensor
     they receive. When an adapter downscales an image (e.g. `max_image_side=1600`), this helper
-    updates `task.image_size`, the WxH bounds in `task.prompt`, and `task.json_schema` (if any)
-    so prompting and reward unscaling both use `sent_size`.
+    updates `task.image_size`, the WxH bounds & embedded JSON Schema in `task.prompt`,
+    `task.json_schema`, and `task.target_text` so prompting, schema validation, and reward
+    unscaling all use `sent_size`.
     """
     uses_pixels = task.output_format == "json_pixels" or (
         task.dynamic_spec is not None and task.dynamic_spec.coord_scale == "pixel"
@@ -490,8 +491,20 @@ def sync_task_pixel_size(task: TaskSpec, sent_size: tuple[int, int]) -> TaskSpec
     from dataclasses import replace
 
     new_prompt = task.prompt
+    new_schema = task.json_schema
+    if new_schema is not None and task.dynamic_spec is not None:
+        old_schema_str = json.dumps(new_schema, indent=2)
+        new_schema = task.dynamic_spec.to_json_schema((w1, h1))
+        if old_schema_str in new_prompt:
+            new_prompt = new_prompt.replace(old_schema_str, json.dumps(new_schema, indent=2))
+
+    orig_dims: list[tuple[int, int]] = []
     if task.image_size is not None and not same_size:
-        w0, h0 = int(task.image_size[0]), int(task.image_size[1])
+        orig_dims.append((int(task.image_size[0]), int(task.image_size[1])))
+    elif task.image_size is None and task.output_format == "json_pixels" and (w1, h1) != (1000, 1000):
+        orig_dims.append((1000, 1000))
+
+    for w0, h0 in orig_dims:
         replacements = [
             (f"{w0}x{h0}", f"{w1}x{h1}"),
             (f"0..{w0}", f"0..{w1}"),
@@ -507,15 +520,21 @@ def sync_task_pixel_size(task: TaskSpec, sent_size: tuple[int, int]) -> TaskSpec
     if f"{w1}x{h1}" not in new_prompt:
         new_prompt = f"{new_prompt}\nImage dimensions: {w1}x{h1} pixels (x in 0..{w1}, y in 0..{h1})."
 
-    new_schema = task.json_schema
-    if new_schema is not None and task.dynamic_spec is not None:
-        new_schema = task.dynamic_spec.to_json_schema((w1, h1))
+    new_target_text = task.target_text
+    if task.target_annotation is not None and not same_size:
+        new_target_text = render_target(
+            task.target_annotation,
+            task.output_format,
+            (w1, h1),
+            task.dynamic_spec,
+        )
 
     return replace(
         task,
         image_size=(w1, h1),
         prompt=new_prompt,
         json_schema=new_schema,
+        target_text=new_target_text,
     )
 
 
@@ -539,9 +558,14 @@ class TaskGenerator:
         self.prompt_split: PromptSplit = prompt_split
         if negative_pool is not None:
             self.negative_pool: NegativeLinePool | None = negative_pool
+        elif isinstance(dataset, OCRDataset):
+            cached = getattr(dataset, "_negative_pool_cache", None)
+            if cached is None:
+                cached = NegativeLinePool(dataset.samples)
+                setattr(dataset, "_negative_pool_cache", cached)
+            self.negative_pool = cached
         elif dataset is not None:
-            samples = dataset.samples if isinstance(dataset, OCRDataset) else dataset
-            self.negative_pool = NegativeLinePool(samples)
+            self.negative_pool = NegativeLinePool(dataset)
         else:
             self.negative_pool = None
 
@@ -623,6 +647,17 @@ class TaskGenerator:
             "full_ocr": lambda: self._make_full_ocr(tid, sample, img_size, tc, rng, forced_format, single_turn=single_turn, split=split),
         }
         spec = dispatch.get(task_type, dispatch["full_ocr"])()
+        if (
+            spec.target_annotation is None or spec.task_type in ("spot_text", "filtered_ocr")
+        ) and "gt_boxes_norm100" not in spec.metadata:
+            src_ann = transform_annotation(sample.annotation, spec.image_transform) if spec.image_transform else sample.annotation
+            gt_boxes = [
+                list(bb)
+                for _, _, ln in src_ann.all_lines()
+                if (bb := polygon_to_bbox(ln.polygon)) is not None
+            ]
+            if gt_boxes:
+                spec.metadata["gt_boxes_norm100"] = gt_boxes
         if single_turn:
             spec.metadata["single_turn"] = True
         return spec
@@ -728,11 +763,20 @@ class TaskGenerator:
     def _make_vqa_presence(
         self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random, split: PromptSplit = "train"
     ) -> TaskSpec:
-        lines = [ln.text.strip() for _, _, ln in sample.annotation.all_lines() if len(ln.text.strip()) >= 3]
+        line_items = [
+            (ln.text.strip(), polygon_to_bbox(ln.polygon))
+            for _, _, ln in sample.annotation.all_lines()
+            if len(ln.text.strip()) >= 3
+        ]
+        lines = [t for t, _ in line_items]
         positive = bool(lines) and (rng.random() < 0.55)
+        pres_meta: dict[str, Any] = {}
         if positive:
             q_str = rng.choice(lines)
             ans = "yes"
+            ev_boxes = [list(bb) for t, bb in line_items if t == q_str and bb is not None]
+            if ev_boxes:
+                pres_meta["evidence_boxes_norm100"] = ev_boxes
         else:
             full_low = "\n".join(lines).lower()
             ref_len = len(rng.choice(lines)) if lines else None
@@ -751,6 +795,7 @@ class TaskGenerator:
             prompt=pick_prompt(VQA_PRESENCE_PROMPTS, rng, split=split, q=q_str),
             image_complexity=sample.complexity.score, task_complexity=tc,
             target_vqa={"kind": "yes_no", "answer": ans},
+            metadata=pres_meta,
         )
 
     def _make_vqa_count(
@@ -791,20 +836,21 @@ class TaskGenerator:
                 return False
             return True
 
-        cands: list[tuple[bool, str]] = []
+        cands: list[tuple[bool, str, tuple[float, float, float, float] | None]] = []
         if _is_good_boundary(lines_with_bb[0][0], lines_with_bb[0][1]):
-            cands.append((True, lines_with_bb[0][0]))
+            cands.append((True, lines_with_bb[0][0], lines_with_bb[0][1]))
         if len(lines_with_bb) > 1 and _is_good_boundary(lines_with_bb[-1][0], lines_with_bb[-1][1]):
-            cands.append((False, lines_with_bb[-1][0]))
+            cands.append((False, lines_with_bb[-1][0], lines_with_bb[-1][1]))
         if not cands:
             return self._make_spot_text(tid, sample, img_size, tc, rng, split)
 
-        ask_first, ans = rng.choice(cands)
+        ask_first, ans, ans_bb = rng.choice(cands)
         prompt = pick_prompt(
             VQA_READING_ORDER_FIRST_PROMPTS if ask_first else VQA_READING_ORDER_LAST_PROMPTS,
             rng,
             split=split,
         )
+        ro_meta: dict[str, Any] = {"evidence_box_norm100": list(ans_bb)} if ans_bb else {}
         return TaskSpec(
             task_id=tid, sample_id=sample.sample_id, code=sample.code,
             image_path=str(sample.image_path), image_size=img_size,
@@ -812,6 +858,7 @@ class TaskGenerator:
             prompt=prompt,
             image_complexity=sample.complexity.score, task_complexity=tc,
             target_vqa={"kind": "text", "answer": ans},
+            metadata=ro_meta,
         )
 
     def _make_vqa_spatial(
@@ -826,12 +873,12 @@ class TaskGenerator:
             return self._make_region_ocr(tid, sample, img_size, tc, rng, None, split)
 
         text_counts = Counter(t for t, _ in items)
-        pairs: list[tuple[str, str, float]] = []
+        pairs: list[tuple[str, str, float, tuple[float, float, float, float], tuple[float, float, float, float]]] = []
         for i, (t1, b1) in enumerate(items):
             if text_counts[t1] != 1 or len(t1) < 3 or not b1 or (b1[3] - b1[1]) < 1.2:
                 continue
             w1 = max(1e-3, b1[2] - b1[0])
-            below_cands: list[tuple[float, str]] = []
+            below_cands: list[tuple[float, str, tuple[float, float, float, float]]] = []
             for j, (t2, b2) in enumerate(items):
                 if i == j or t1 == t2 or not b2 or len(t2) < 3 or (b2[3] - b2[1]) < 1.2:
                     continue
@@ -839,19 +886,19 @@ class TaskGenerator:
                 x_ov = min(b1[2], b2[2]) - max(b1[0], b2[0])
                 gap = b2[1] - b1[3]
                 if x_ov >= 0.50 * min(w1, w2) and 0.0 < gap < 10.0:
-                    below_cands.append((gap, t2))
+                    below_cands.append((gap, t2, b2))
             if not below_cands:
                 continue
             below_cands.sort(key=lambda x: x[0])
             if len(below_cands) >= 2 and (below_cands[1][0] - below_cands[0][0]) < 3.0:
                 continue
             if text_counts[below_cands[0][1]] == 1:
-                pairs.append((t1, below_cands[0][1], below_cands[0][0]))
+                pairs.append((t1, below_cands[0][1], below_cands[0][0], b1, below_cands[0][2]))
 
         if not pairs:
             return self._make_region_ocr(tid, sample, img_size, tc, rng, None, split)
         pairs.sort(key=lambda x: x[2])
-        top_txt, bot_txt, _ = rng.choice(pairs[: max(1, len(pairs) // 2)])
+        top_txt, bot_txt, _, top_bb, bot_bb = rng.choice(pairs[: max(1, len(pairs) // 2)])
         ask_below = rng.random() < 0.65
         if ask_below:
             prompt = pick_prompt(VQA_SPATIAL_BELOW_PROMPTS, rng, split=split, anchor=top_txt)
@@ -866,6 +913,7 @@ class TaskGenerator:
             prompt=prompt,
             image_complexity=sample.complexity.score, task_complexity=tc,
             target_vqa={"kind": "text", "answer": ans},
+            metadata={"evidence_boxes_norm100": [list(top_bb), list(bot_bb)]},
         )
 
     def _make_vqa_attribute(
@@ -877,16 +925,18 @@ class TaskGenerator:
                 txt = (ln.text or "").strip()
                 if len(txt) < 2:
                     continue
+                bb = polygon_to_bbox(ln.polygon)
                 cols = obj.effective_line_colors(ln)
                 if cols:
-                    cands.append(("color", txt, cols[0]))
+                    cands.append(("color", txt, cols[0], bb))
                 if obj.script:
-                    cands.append(("script", txt, obj.script))
+                    cands.append(("script", txt, obj.script, bb))
                 if obj.language:
-                    cands.append(("language", txt, obj.language))
+                    cands.append(("language", txt, obj.language, bb))
         if not cands:
             return self._make_spot_text(tid, sample, img_size, tc, rng, split)
-        kind, txt, val = rng.choice(cands)
+        kind, txt, val, bb = rng.choice(cands)
+        attr_meta: dict[str, Any] = {"evidence_box_norm100": list(bb)} if bb else {}
         if kind == "color":
             return TaskSpec(
                 task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -895,6 +945,7 @@ class TaskGenerator:
                 prompt=pick_prompt(VQA_COLOR_PROMPTS, rng, split=split, txt=txt),
                 image_complexity=sample.complexity.score, task_complexity=tc,
                 target_vqa={"kind": "color", "answer": val, "family": _color_family(val)},
+                metadata=attr_meta,
             )
         if kind == "script":
             return TaskSpec(
@@ -904,6 +955,7 @@ class TaskGenerator:
                 prompt=pick_prompt(VQA_SCRIPT_PROMPTS, rng, split=split, txt=txt),
                 image_complexity=sample.complexity.score, task_complexity=tc,
                 target_vqa={"kind": "exact_ci", "answer": val},
+                metadata=attr_meta,
             )
         return TaskSpec(
             task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -912,6 +964,7 @@ class TaskGenerator:
             prompt=pick_prompt(VQA_LANGUAGE_PROMPTS, rng, split=split, txt=txt),
             image_complexity=sample.complexity.score, task_complexity=tc,
             target_vqa={"kind": "exact_ci", "answer": val},
+            metadata=attr_meta,
         )
 
     # ---- Phase 2 New Tasks ----
@@ -1074,6 +1127,10 @@ class TaskGenerator:
             ans_val = float(sum(1 for v in vals if v > thresh))
             prompt = pick_prompt(NUMERIC_COUNT_ABOVE_PROMPTS, rng, split=split, label=label, thresh=thresh)
 
+        num_meta: dict[str, Any] = {"numeric_kind": cand["kind"], "values": vals}
+        if cand.get("evidence_boxes"):
+            num_meta["evidence_boxes_norm100"] = [list(b) for b in cand["evidence_boxes"]]
+
         return TaskSpec(
             task_id=tid, sample_id=sample.sample_id, code=sample.code,
             image_path=str(sample.image_path), image_size=img_size,
@@ -1087,7 +1144,7 @@ class TaskGenerator:
                 "tol": 0.01 if op != "count_above" else 0.0,
                 "op": op,
             },
-            metadata={"numeric_kind": cand["kind"], "values": vals},
+            metadata=num_meta,
         )
 
     def _make_vqa_rule_logic(
@@ -1168,6 +1225,14 @@ class TaskGenerator:
         use_json = tc >= 0.45 and rng.random() < 0.5
 
         if is_answerable and ans_txt is not None:
+            ev_boxes = [
+                list(bb)
+                for _, _, ln in sample.annotation.all_lines()
+                if ans_txt.lower() in (ln.text or "").lower()
+                for bb in (polygon_to_bbox(ln.polygon),)
+                if bb is not None
+            ]
+            ans_meta: dict[str, Any] = {"evidence_boxes_norm100": ev_boxes} if ev_boxes else {}
             if use_json:
                 return TaskSpec(
                     task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -1177,6 +1242,7 @@ class TaskGenerator:
                     image_complexity=sample.complexity.score, task_complexity=tc,
                     target_vqa={"kind": "unanswerable_json", "answerable": True, "answer": ans_txt},
                     target_text=json.dumps({"answerable": True, "answer": ans_txt}, ensure_ascii=False),
+                    metadata=ans_meta,
                 )
             return TaskSpec(
                 task_id=tid, sample_id=sample.sample_id, code=sample.code,
@@ -1185,6 +1251,7 @@ class TaskGenerator:
                 prompt=pick_prompt(VQA_UNANSWERABLE_PROMPTS, rng, split=split, question=question),
                 image_complexity=sample.complexity.score, task_complexity=tc,
                 target_vqa={"kind": "text", "answer": ans_txt},
+                metadata=ans_meta,
             )
 
         if use_json:
@@ -1244,6 +1311,9 @@ class TaskGenerator:
 
         if tc >= 0.65 and relations and rng.random() < 0.5:
             clean_rels = [{"row": r["row"], "col": r["col"], "value": r["value"]} for r in relations]
+            rel_meta: dict[str, Any] = {"table_mode": "relations_json"}
+            if "boxes" in tbl:
+                rel_meta["evidence_boxes_norm100"] = [list(bb) for row in tbl["boxes"] for bb in row]
             return TaskSpec(
                 task_id=tid, sample_id=sample.sample_id, code=sample.code,
                 image_path=str(sample.image_path), image_size=img_size,
@@ -1252,6 +1322,7 @@ class TaskGenerator:
                 image_complexity=sample.complexity.score, task_complexity=tc,
                 target_vqa={"kind": "table_relations", "relations": clean_rels},
                 target_text=json.dumps({"relations": clean_rels}, ensure_ascii=False),
+                metadata=rel_meta,
             )
 
         if relations and rng.random() < 0.65:
@@ -1286,23 +1357,31 @@ class TaskGenerator:
         self, tid: str, sample: OCRSample, img_size, tc: float, rng: random.Random, split: PromptSplit = "train"
     ) -> TaskSpec:
         """OCR verification & minimal-diff correction task."""
-        lines = [ln.text.strip() for _, _, ln in sample.annotation.all_lines() if ln.text.strip()]
-        if not lines:
+        raw_items = [
+            (ln.text.strip(), polygon_to_bbox(ln.polygon))
+            for _, _, ln in sample.annotation.all_lines()
+            if ln.text.strip()
+        ]
+        if not raw_items:
             return self._make_full_ocr(tid, sample, img_size, tc, rng, "plain_text", split=split)
+        total_raw = len(raw_items)
+        full_page_lower = "\n".join(t for t, _ in raw_items).lower()
         # Cap draft length so verify/correct stays focused and avoids 4,000+ char single-typo cliffs
         max_lines = 25
         max_chars = 1500
-        if len(lines) > max_lines:
-            start = rng.randint(0, len(lines) - max_lines)
-            lines = lines[start : start + max_lines]
-        capped: list[str] = []
+        if len(raw_items) > max_lines:
+            start = rng.randint(0, len(raw_items) - max_lines)
+            raw_items = raw_items[start : start + max_lines]
+        capped_items: list[tuple[str, tuple[float, float, float, float] | None]] = []
         tot_chars = 0
-        for ln in lines:
-            if capped and tot_chars + len(ln) + 1 > max_chars:
+        for txt, bb in raw_items:
+            if capped_items and tot_chars + len(txt) + 1 > max_chars:
                 break
-            capped.append(ln)
-            tot_chars += len(ln) + 1
-        lines = capped
+            capped_items.append((txt, bb))
+            tot_chars += len(txt) + 1
+        lines = [txt for txt, _ in capped_items]
+        slice_boxes = [list(bb) for _, bb in capped_items if bb is not None]
+        is_excerpt = len(lines) < total_raw
         clean_text = "\n".join(lines)
         is_exact = rng.random() < 0.30
         if is_exact:
@@ -1311,14 +1390,40 @@ class TaskGenerator:
             status = "exact"
         else:
             n_edits = 1 if tc < 0.60 else rng.randint(1, 3)
-            draft, edits = corrupt_transcript(lines, rng, n_edits=n_edits)
+            extra_toks: list[str] = []
+            if self.negative_pool is not None:
+                for _ in range(4):
+                    nt = self.negative_pool.sample_negative_token(
+                        sample, rng, forbid_text_lower=full_page_lower
+                    )
+                    if nt and nt not in extra_toks:
+                        extra_toks.append(nt)
+            draft, edits = corrupt_transcript(
+                lines, rng, n_edits=n_edits, extra_tokens=extra_toks or None
+            )
             status = "corrected"
+
+        prompt = pick_prompt(OCR_VERIFY_CORRECT_PROMPTS, rng, split=split, draft=draft)
+        if is_excerpt:
+            scope_note = (
+                f'\nNote: The draft below covers ONLY a contiguous {len(lines)}-line excerpt of the image '
+                f'(from "{lines[0][:40]}" to "{lines[-1][:40]}"). Verify and return ONLY this excerpt—do NOT '
+                f"add lines from outside this excerpt."
+            )
+            if "\n\nDRAFT:\n" in prompt:
+                prompt = prompt.replace("\n\nDRAFT:\n", f"{scope_note}\n\nDRAFT:\n", 1)
+            else:
+                prompt = f"{scope_note.lstrip()}\n{prompt}"
+
+        vc_meta: dict[str, Any] = {"edits": edits, "is_exact": is_exact, "is_excerpt": is_excerpt}
+        if slice_boxes:
+            vc_meta["evidence_boxes_norm100"] = slice_boxes
 
         return TaskSpec(
             task_id=tid, sample_id=sample.sample_id, code=sample.code,
             image_path=str(sample.image_path), image_size=img_size,
             task_type="ocr_verify_correct", output_format="vqa_json",
-            prompt=pick_prompt(OCR_VERIFY_CORRECT_PROMPTS, rng, split=split, draft=draft),
+            prompt=prompt,
             image_complexity=sample.complexity.score, task_complexity=tc,
             target_vqa={
                 "kind": "verify_correct",
@@ -1328,7 +1433,7 @@ class TaskGenerator:
                 "edits": edits,
             },
             target_text=json.dumps({"status": status, "corrected_text": clean_text}, ensure_ascii=False),
-            metadata={"edits": edits, "is_exact": is_exact},
+            metadata=vc_meta,
         )
 
     def _make_orientation_trap(
