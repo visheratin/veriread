@@ -191,6 +191,8 @@ class AdaptiveTaskSampler:
         single_turn_prob: float = 0.30,
         image_complexity_start: float = 0.35,
         image_complexity_end: float = 0.95,
+        wide_complexity_every: int = 4,
+        ramp_rows: int = 2500,
         gamma: float = 1.5,
         floor: float = 0.08,
         prior_n: float = 3.0,
@@ -209,6 +211,8 @@ class AdaptiveTaskSampler:
         self.single_turn_prob = float(single_turn_prob)
         self.image_complexity_start = float(image_complexity_start)
         self.image_complexity_end = float(image_complexity_end)
+        self.wide_complexity_every = max(0, int(wide_complexity_every))
+        self._ramp_rows = max(1, int(ramp_rows))
         self.gamma = float(gamma)
         self.floor = float(floor)
         self.prior_n = float(prior_n)
@@ -303,10 +307,14 @@ class AdaptiveTaskSampler:
         slot_idx = int(row.get("slot_idx", 0))
         rng = random.Random(int(row.get("seed", slot_idx)))
 
-        prog = min(1.0, max(0.0, slot_idx / max(1, self._num_rows - 1)))
-        ic_cap = self.image_complexity_start + prog * (
-            self.image_complexity_end - self.image_complexity_start
-        )
+        if self.wide_complexity_every > 0 and (slot_idx % self.wide_complexity_every == 0):
+            ic_cap = rng.uniform(0.10, 0.95)
+        else:
+            ramp_denom = max(1, min(self._num_rows, self._ramp_rows) - 1)
+            prog = min(1.0, max(0.0, slot_idx / ramp_denom))
+            ic_cap = self.image_complexity_start + prog * (
+                self.image_complexity_end - self.image_complexity_start
+            )
         sample = self._curriculum.sample_image(
             self._dataset, rng, image_complexity=ic_cap, stratified_by_code=True
         )

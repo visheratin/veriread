@@ -733,6 +733,7 @@ def test_eval_frontier_models_telemetry_and_reproduce_md_cli_flags() -> None:
     fake_modal.Volume = _DummyModalObj()  # type: ignore[attr-defined]
     fake_modal.Image = _DummyModalObj()  # type: ignore[attr-defined]
     fake_modal.Secret = _DummyModalObj()  # type: ignore[attr-defined]
+    fake_modal.Retries = _DummyModalObj()  # type: ignore[attr-defined]
 
     with patch.dict(sys.modules, {"modal": fake_modal}):
         import importlib
@@ -842,4 +843,89 @@ def test_tight_whole_image_grounding_training_shaping_and_boosts(tmp_path: Path)
         {"low": [0.7], "mid": [0.7], "high": [0.7], "hard": [0.7]},
     )
     assert sampler.task_type_weights["grounded_ocr"] > sampler.task_type_weights["full_ocr"] * 1.3
+
+
+def test_fireworks_self_healing_resume_and_wide_complexity(tmp_path: Path) -> None:
+    """Verify Fireworks auto-resume archives dataloader.json safely and AdaptiveTaskSampler covers hard images early."""
+    import importlib
+
+    from veriread.adapters.fireworks_adapter import AdaptiveTaskSampler, build_veriread_train_slots
+
+    fake_modal = types.ModuleType("modal")
+
+    class _DummyModalObj:
+        def __getattr__(self, _name: str) -> Any:
+            return lambda *a, **kw: self
+
+        def __call__(self, *a: Any, **kw: Any) -> Any:
+            if a and callable(a[0]) and not kw:
+                return a[0]
+            return lambda fn: fn
+
+    fake_modal.App = lambda *a, **kw: _DummyModalObj()  # type: ignore[attr-defined]
+    fake_modal.Volume = _DummyModalObj()  # type: ignore[attr-defined]
+    fake_modal.Image = _DummyModalObj()  # type: ignore[attr-defined]
+    fake_modal.Secret = _DummyModalObj()  # type: ignore[attr-defined]
+    fake_modal.Retries = _DummyModalObj()  # type: ignore[attr-defined]
+
+    with patch.dict(sys.modules, {"modal": fake_modal}):
+        m_fw = importlib.reload(importlib.import_module("examples.modal_train_fireworks"))
+
+    # 1. Auto-resume picks up newer checkpoint from dataloader.json, archives manifest, and derives a fresh seed
+    log_dir = tmp_path / "run_log"
+    log_dir.mkdir()
+    dl_payload = {
+        "schema_version": 3,
+        "checkpoints": {
+            "acct/run-1/vr-fw-state-step-185": {"step": 185, "cursor_state": {"data_consumed": 50}},
+            "acct/run-1/vr-fw-state-step-190": {"step": 190, "cursor_state": {"data_consumed": 100}},
+        },
+    }
+    (log_dir / "dataloader.json").write_text(json.dumps(dl_payload), encoding="utf-8")
+
+    ckpt, step, new_seed, archived = m_fw._resolve_resume_from_log_dir(
+        log_dir,
+        init_from_checkpoint="acct/run-0/vr-fw-state-step-180",
+        step_offset=180,
+        run_name="veriread-small-v15",
+        seed=12345,
+    )
+    assert ckpt == "acct/run-1/vr-fw-state-step-190"
+    assert step == 190
+    assert new_seed != 12345
+    assert archived is True
+    assert not (log_dir / "dataloader.json").exists()
+    assert (log_dir / "dataloader.pre_resume_step_190.json").is_file()
+
+    # Subsequent retry before a new checkpoint is written still finds step 190 from the archived manifest!
+    ckpt2, step2, new_seed2, archived2 = m_fw._resolve_resume_from_log_dir(
+        log_dir,
+        init_from_checkpoint="acct/run-0/vr-fw-state-step-180",
+        step_offset=180,
+        run_name="veriread-small-v15",
+        seed=12345,
+    )
+    assert ckpt2 == "acct/run-1/vr-fw-state-step-190"
+    assert step2 == 190
+    assert new_seed2 == new_seed
+    assert archived2 is False
+
+    # 2. Resumed image_complexity_start auto-advances from 0.35 (step 0) to 0.62 (step 180), capped at 0.65
+    assert m_fw._compute_effective_ic_start(-1.0, 0) == pytest.approx(0.35)
+    assert m_fw._compute_effective_ic_start(-1.0, 180) == pytest.approx(0.62)
+    assert m_fw._compute_effective_ic_start(-1.0, 500) == pytest.approx(0.65)
+    assert m_fw._compute_effective_ic_start(0.50, 180) == pytest.approx(0.50)
+
+    # 3. Wide-complexity sampling exposes high-complexity images right from early slots (even with ic_start=0.35)
+    s_easy = _make_sample(tmp_path, name="easy_ic", n_lines=2)
+    s_easy.complexity.score = 0.20
+    s_hard = _make_sample(tmp_path, name="hard_ic", n_lines=8)
+    s_hard.complexity.score = 0.88
+    ds_ic = OCRDataset([s_easy, s_hard])
+    sampler = AdaptiveTaskSampler(ds_ic, num_rows=8000, image_complexity_start=0.35, image_complexity_end=0.95)
+    slots = build_veriread_train_slots(num_rows=80, seed=777)
+    seen_ids = [sampler.resolve_row(row)[0].sample_id for row in slots]
+    assert s_hard.sample_id in seen_ids
+    assert s_easy.sample_id in seen_ids
+
 
